@@ -1,0 +1,10 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  check:
+    uses: imelonkid/melon-ci/.github/workflows/pr-check.yml@v2
+    with:
+      node-version: "22"
