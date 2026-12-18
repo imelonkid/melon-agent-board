@@ -2,7 +2,7 @@
 
 本地优先的多 Agent 委派看板。打开一个任务，看到谁在做什么、哪一步需要你介入，以及谁已经验收了结果。
 
-**阶段 · 本地接入实验**　已支持显式接入 Antigravity 委派脚本和按轮验收。只读预览显示事件列表。[产品提案](docs/PRODUCT.md)中的节点画布与自动接管仍在设计中。
+**阶段 · 本地接入实验**　已支持显式接入 Antigravity 委派脚本和按轮验收。只读画布可切换时间轴和列表，支持任务切换、分轮验收与事件回放。[产品提案](docs/PRODUCT.md)中的接管和跨节点依赖需要额外上报。
 
 ## 本地试用
 
@@ -11,6 +11,8 @@ Python 3.10+，仅使用标准库。在仓库根目录执行以下命令打开�
 ```sh
 python3 board.py serve
 ```
+
+画布按任务显示 Codex 和各个分工。点节点查看轮次和事件，点事件跳到对应时刻。执行耗时从启动计到提交或失败，等待验收单独显示在时间轴上。回放按本机入库时间推进，点击「回到最新」恢复跟随。对尚未结束的运行，耗时计算到当前回放位置或最近一次任务事件，无法判断进程是否仍存活。
 
 另开终端。真实运行需要已配置的 agy 和 [antigravity-delegate](https://github.com/imelonkid/melon-skills/tree/main/skills/antigravity-delegate)。将 DELEGATE 指向可信安装的 scripts/delegate.py。此命令会向 AGY 发出真实只读任务，请仅在授权范围内运行。
 
@@ -27,7 +29,7 @@ python3 board.py review "${RUN_ID:?请指定轮次}" accepted
 python3 board.py snapshot > data/snapshot.html
 ```
 
-默认数据存放在 data/events.db。别名请避免敏感信息。只记录显式接入的运行，完整边界见[事件协议](docs/EVENTS.md)。离线测试运行 `bash scripts/ci-test.sh`，不需要 agy。
+快照包含库内所有任务的别名、运行 ID 和时间戳，仅供本地查看。页面内嵌 Vue 3.5.46 和 MIT 声明，无需 CDN。默认数据存放在 data/events.db。别名请避免敏感信息。只记录显式接入的运行，完整边界见[事件协议](docs/EVENTS.md)。离线测试运行 `bash scripts/ci-test.sh`，不需要 agy。
 
 ## 一次并行检查
 

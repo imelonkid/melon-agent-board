@@ -1,6 +1,5 @@
 """Read-only local observer for antigravity-delegate. Python 3.10+."""
 import argparse
-import html
 import json
 import re
 import sqlite3
@@ -19,8 +18,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS run_events ON events(run,seq);
 """
-LABEL = dict(start="启动中", init="执行中", step="执行中", submitted="待复核",
-             failed="未完成", unknown="状态未知", accepted="已验收", rejected="验收未通过")
+UI = Path(__file__).resolve().parent / "ui"
 
 
 def connect(path):
@@ -113,64 +111,36 @@ def history(db):
     return list(runs.values())
 
 
-def page(runs):
-    groups = {}
-    for r in runs:
-        groups.setdefault(r["task"], {}).setdefault(r["work"], []).append(r)
-    body = []
-    for task, items in reversed(groups.items()):
-        body.append(f"<h2>{html.escape(task)} <small> / {len(items)} 项工作</small></h2>")
-        for name, rounds in items.items():
-            r = rounds[-1]
-            state = r["events"][-1]["kind"]
-            body.append(f'<article><b>{html.escape(name)}</b> <span class="{state}">{LABEL[state]}</span>'
-                        f'<p>Codex → Antigravity · R{len(rounds)}</p>')
-            for i, item in reversed(list(enumerate(rounds, 1))):
-                body.append(f'<h4>R{i} · {html.escape(item["run"])}</h4>')
-                for e in item["events"]:
-                    text = "步骤更新" if e["kind"] == "step" else LABEL[e["kind"]]
-                    body.append(f'<div>{e["at"][11:23]}　{text}　{html.escape(e["tool"])}</div>')
-            body.append("</article>")
-    content = "".join(body) or "<p>等待首次委派</p>"
-    return """<!doctype html><html lang="zh"><meta charset="utf-8">
-<title>melon.board · 委派记录</title>
-<style>body{margin:5vh auto;width:min(90%,900px);background:#f5f6f8;color:#172339;font:15px system-ui}
-article{background:white;border:1px solid #dfe4ec;padding:22px;border-radius:14px;margin:12px 0}
-b{font-size:19px}span{float:right;color:#284cd5}small,p,h4{color:#637088}
-div{font:13px/2 monospace}.failed,.rejected{color:#c23c40}.accepted{color:#008264}
-.submitted,.unknown{color:#a56800}h4{overflow-wrap:anywhere}</style>
-<h1>melon<span style="float:none">.</span>board</h1>
-<p>仅显示已接入的运行 · 最后记录状态 · UTC</p><small id="sync"></small>
-<main>""" + content + """</main></html>"""
+def page(runs, live=False):
+    """Embed escaped data last, outside the Vue template."""
+    payload = json.dumps({"live": live, "runs": runs}, ensure_ascii=False).replace("<", "\\u003c")
+    template = (UI / "canvas.html").read_text(encoding="utf-8")
+    vendor = UI / "vendor"
+    vue = (vendor / "vue-3.5.46.js").read_text(encoding="utf-8")
+    license_text = (vendor / "LICENSE").read_text(encoding="utf-8")
+    return (template.replace("/* VUE */", f"/*{license_text}*/\n{vue}")
+            .replace("/* APP */", (UI / "canvas.js").read_text(encoding="utf-8"))
+            .replace("/* CSS */", (UI / "canvas.css").read_text(encoding="utf-8"))
+            .replace("__DATA__", payload))
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}" or self.path != "/":
+        if (self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}"
+                or self.path not in ("/", "/events")):
             self.send_error(404)
             return
         db = connect(self.server.path)
         try:
-            body = page(history(db))
+            runs = history(db)
         finally:
             db.close()
-        body = body.replace("</html>", """<script>
-async function refresh(){
-  const sync=document.querySelector('#sync');
-  try{
-    const res=await fetch('/',{signal:AbortSignal.timeout(2500)});
-    if(!res.ok)throw Error();
-    const next=new DOMParser().parseFromString(await res.text(),'text/html').querySelector('main');
-    const old=document.querySelector('main');
-    if(!old.isEqualNode(next))old.replaceWith(next);
-    sync.textContent='本地预览已连接 · 每秒刷新';
-  }catch{sync.textContent='连接中断 · 以下为上次快照'}
-  setTimeout(refresh,1000)
-}
-refresh()
-</script></html>""").encode()
+        if self.path == "/events":
+            body, mime = json.dumps(runs).encode(), "application/json"
+        else:
+            body, mime = page(runs, live=True).encode(), "text/html"
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

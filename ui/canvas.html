@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>melon.board · 委派画布</title>
+<style>/* CSS */</style>
+<div id="app" v-cloak>
+<header>
+  <svg width="32" height="32" viewBox="0 0 32 32"><g transform="rotate(-24 16 16)"><path d="M1 11a15 15 0 0 0 30 0" fill="#284cd5"/><path d="M4 11a12 12 0 0 0 24 0" fill="#a3c6ff" stroke="white" stroke-width="1.5"/><path d="M11 14l-1 2m6-2v3m5-3 1 2" stroke="#284cd5" stroke-width="2" stroke-linecap="round"/></g></svg>
+  <strong>melon<em>.</em>board</strong><span class="crumb">委派任务　 / </span>
+  <select v-if="tasks.length" v-model="task" @change="reset" aria-label="切换任务"><option v-for="name in tasks">{{name}}</option></select>
+  <label class="search push" v-if="tasks.length"><icon name="search"></icon><input placeholder="搜索分工" v-model="query" @keydown.enter="find" @keydown.esc="query=''">
+    <div v-if="query" class="matches"><button v-for="name in matches" @click="find(name)">{{name}}</button><small v-if="!matches.length">无匹配分工</small></div>
+  </label>
+  <span class="sync" :class="{down:offline}"><i></i>{{offline?'连接中断 · 保留快照':live?'本地实时':'离线快照'}}</span>
+  <button title="切换详情" @click="panel=!panel"><icon name="panel"></icon></button>
+</header>
+<template v-if="tasks.length">
+<section>
+  <div><h1>{{task}}</h1><small>{{stamp(first).slice(0,10)}}　·　Codex → Antigravity　·　{{runs.length}} 轮委派</small></div>
+  <div class="stats push"><div v-for="s in stats" :style="{color:s.color}"><i></i>{{s.label}} <b>{{s.count}}</b></div></div>
+</section>
+<main>
+  <div id="area" ref="area">
+    <div class="toolbar">
+      <nav><button v-for="(name,v) in ['节点画布','时间轴','列表']" :class="{on:view===v}" @click="view=v"><icon :name="['tree','bars','list'][v]"></icon>{{name}}</button></nav>
+      <nav v-if="!view" class="push"><button @click="layout"><icon name="layout"></icon>自动布局</button></nav>
+    </div>
+    <div v-show="!view" id="board" :style="{backgroundPosition:x+'px '+y+'px'}" @wheel.prevent="wheel" @pointerdown="startDrag" @pointermove="move" @pointerup="endDrag" @pointercancel="drag=null">
+      <div id="world" :style="{transform:'translate('+x+'px,'+y+'px) scale('+z+')'}">
+        <svg class="edges" width="1" height="1">
+          <g v-for="edge in edges" :stroke="edge.color" fill="none" stroke-width="2">
+            <path :d="edge.path" :stroke-dasharray="edge.dash"/>
+            <circle :cx="edge.end.x" :cy="edge.end.y" r="4" fill="white"/>
+          </g>
+        </svg>
+        <button v-for="(n,k) in nodes" :key="n.name" :data-index="k" class="node" :class="{selected:panel&&chosen===k,ghost:n.state==='future'}"
+          :style="{left:n.x+'px',top:n.y+'px'}" @click="$event.detail===0 && pick(k)">
+          <div class="line"><brand :root="!k"></brand><b>{{k?'Antigravity':'Codex'}}</b><span class="tag push" :style="{color:n.color}"><i></i>{{n.label}}</span></div>
+          <h2>{{k?n.name:'委派与验收'}}</h2>
+          <div class="muted">{{n.note}}</div>
+          <div class="line bottom"><span>{{k?'R'+n.round+'　·　'+n.count+' 条事件':names.length+' 项分工'}}</span><time class="push">{{k?duration(n.elapsed):total+' 条事件'}}</time></div>
+        </button>
+      </div>
+    </div>
+    <template v-if="!view">
+      <nav class="zoom"><button @click="scale(z/1.2)" title="缩小">−</button><button @click="scale(1)">{{Math.round(z*100)}}%</button><button @click="scale(z*1.2)" title="放大">＋</button><button title="适应画布" @click="fit"><icon name="fit"></icon></button></nav>
+      <svg class="mini" :viewBox="bounds.join(' ')" @click="locate"><rect v-for="n in nodes" :x="n.x" :y="n.y" width="268" height="158" rx="18" :fill="n.color" opacity=".68"/><rect :x="-x/z" :y="-y/z" :width="w/z" :height="h/z" stroke="#284cd5" stroke-width="6" fill="#284cd50a"/></svg>
+    </template>
+    <div v-else class="table">
+      <div class="line caption"><b>{{view===1?'执行与验收时间轴':'分工列表'}}</b><small class="push">{{view===1?'蓝色 · 执行　橙色 · 待复核':'按启动时间排序'}}</small></div>
+      <button class="row" v-for="(n,k) in nodes.slice(1)" :class="{on:chosen===k+1}" @click="pick(k+1)">
+        <b>{{n.name}}</b><span :style="{color:n.color}">{{n.label}}</span>
+        <div v-if="view===1" class="track"><span v-for="bar in n.bars" :style="bar"></span></div>
+        <small v-else>{{n.note}}</small><time>{{duration(n.elapsed)}}</time>
+      </button>
+    </div>
+  </div>
+  <aside v-if="panel&&node">
+    <div class="line muted">节点详情<button class="push" title="关闭详情" @click="panel=false"><icon name="close"></icon></button></div>
+    <div class="line identity"><brand :root="!chosen"></brand><b>{{chosen?'Antigravity':'Codex'}}</b><span class="tag push" :style="{color:node.color}"><i></i>{{node.label}}</span></div>
+    <h2>{{chosen?node.name:'委派与验收'}}</h2>
+    <template v-if="chosen&&node.round">
+      <div class="rounds"><button v-for="(r,i) in node.rounds" :class="{on:r.run===current.run}" @click="round=r.run">R{{i+1}}</button></div>
+      <div class="details">
+        <p>执行结果<b>{{result(current)}}</b></p><p>主控验收<b>{{verdict(current)}}</b></p>
+        <p>执行耗时<b>{{duration(elapsed(current))}}</b></p>
+        <p>运行 ID <code :title="current.run">{{current.run.slice(0,12)}}…</code></p>
+      </div>
+    </template>
+    <p class="muted" v-else>{{chosen?'此时尚无执行记录。':'汇总当前任务已接入的分工。尚无主控收尾事件。'}}</p>
+    <div class="line caption"><b>事件记录 · {{log.length}}</b><small class="push">本地时间</small></div>
+    <button v-for="e in log" class="event" @click="seek(e.ms)" title="定位到该时间">
+      <time>{{stamp(e.ms).slice(11)}}</time><i :style="{color:color(e.kind)}"></i><span>{{chosen?'':e.work+' · '}}{{eventName(e)}}</span>
+    </button>
+  </aside>
+</main>
+<footer>
+  <button class="primary" @click="togglePlay" :title="playing?'暂停':'播放'"><icon :name="playing?'pause':'play'"></icon></button>
+  <button @click="seek(first)" title="回到起点"><icon name="back"></icon></button>
+  <b>{{cursor===null?'最新':'回放'}}</b><time>{{duration(at-first)}}</time>
+  <input type="range" aria-label="回放时间" :min="first" :max="last" :value="at" @input="seek(+$event.target.value)">
+  <time>{{duration(last-first)}}</time><button class="box" @click="speed=speed===1?4:speed===4?10:1">{{speed}}×</button>
+  <button class="box" @click="latest">回到最新</button>
+</footer>
+</template>
+<h2 v-else class="empty">等待首次委派</h2>
+</div>
+<script type="application/json" id="payload">__DATA__</script>
+<script>/* VUE */</script>
+<script>/* APP */</script>
+</html>

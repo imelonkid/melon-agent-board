@@ -8,6 +8,10 @@ from pathlib import Path
 import board
 
 
+def payload(page):
+    return json.loads(page.split('id="payload">', 1)[1].split('</script>', 1)[0])
+
+
 class ObserverTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -47,7 +51,9 @@ class ObserverTest(unittest.TestCase):
         board.review(self.db, "old", "rejected")
         runs = board.history(self.db)
         self.assertEqual(runs[-1]["run"], "new")
-        self.assertIn('class="submitted"', board.page(runs))
+        data = payload(board.page(runs))
+        self.assertEqual(data["runs"][-1]["events"][-1]["kind"], "submitted")
+        self.assertEqual(data["runs"][0]["events"][-1]["kind"], "rejected")
 
     def test_missing_result_and_failed_exit(self):
         self.feed([dict(event="init")])
@@ -64,6 +70,17 @@ class ObserverTest(unittest.TestCase):
         for task in ("T", "U"):
             for work in ("A", "B"):
                 board.append(self.db, (task, work, task + work), "start")
-        output = board.page(board.history(self.db))
-        self.assertEqual(output.count("2 项工作"), 2)
-        self.assertEqual(output.count("<article>"), 4)
+        runs = payload(board.page(board.history(self.db)))["runs"]
+        self.assertEqual([(r["task"], r["work"]) for r in runs],
+                         [("T", "A"), ("T", "B"), ("U", "A"), ("U", "B")])
+
+    def test_canvas_snapshot(self):
+        marker = "</script><script>alert(1)</script>"
+        board.append(self.db, ("task", marker, "run"), "init")
+        runs = board.history(self.db)
+        snapshot = board.page(runs)
+        self.assertNotIn(marker, snapshot)
+        self.assertEqual(payload(snapshot), {"live": False, "runs": runs})
+        self.assertEqual(payload(board.page(runs, live=True)), {"live": True, "runs": runs})
+        self.assertNotIn("<script src=", snapshot)
+        self.assertIn("vue v3.5.46", snapshot)
