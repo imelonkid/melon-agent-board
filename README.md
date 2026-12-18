@@ -2,7 +2,32 @@
 
 本地优先的多 Agent 委派看板。打开一个任务，看到谁在做什么、哪一步需要你介入，以及谁已经验收了结果。
 
-**项目阶段 · 产品设计**　目前提供[产品提案与验收场景](docs/PRODUCT.md)，尚无可安装版本或实时采集器。
+**阶段 · 本地接入实验**　已支持显式接入 Antigravity 委派脚本和按轮验收。只读预览显示事件列表。[产品提案](docs/PRODUCT.md)中的节点画布与自动接管仍在设计中。
+
+## 本地试用
+
+Python 3.10+，仅使用标准库。在仓库根目录执行以下命令打开只读预览。访问终端打印的本机 URL，按 Ctrl+C 停止。
+
+```sh
+python3 board.py serve
+```
+
+另开终端。真实运行需要已配置的 agy 和 [antigravity-delegate](https://github.com/imelonkid/melon-skills/tree/main/skills/antigravity-delegate)。将 DELEGATE 指向可信安装的 scripts/delegate.py。此命令会向 AGY 发出真实只读任务，请仅在授权范围内运行。
+
+```sh
+python3 board.py run demo-01 docs "${DELEGATE:?请先指定委派脚本}" --cwd . --require-read README.md <<'TASK'
+只用 read_file 阅读 README.md，概括项目阶段。禁止命令、修改和转派。
+TASK
+```
+
+核对输出后，将 RUN_ID 设为 stderr 中给出的 run_id，按实际结论使用 accepted 或 rejected。
+
+```sh
+python3 board.py review "${RUN_ID:?请指定轮次}" accepted
+python3 board.py snapshot > data/snapshot.html
+```
+
+默认数据存放在 data/events.db。别名请避免敏感信息。只记录显式接入的运行，完整边界见[事件协议](docs/EVENTS.md)。离线测试运行 `bash scripts/ci-test.sh`，不需要 agy。
 
 ## 一次并行检查
 
