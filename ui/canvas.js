@@ -1,9 +1,19 @@
 const seed = JSON.parse(document.getElementById('payload').textContent)
-const palette = {start:'#2959cd',init:'#2959cd',step:'#2959cd',submitted:'#a56800',
-  accepted:'#008264',failed:'#c23c40',rejected:'#c23c40',unknown:'#637088',future:'#8694ab'}
+const palette = {start:'var(--sub)',init:'var(--sub)',step:'var(--sub)',submitted:'var(--warn)',
+  accepted:'var(--ok)',failed:'var(--bad)',rejected:'var(--bad)',unknown:'var(--sub)',future:'#8694ab'}
 const labels = {start:'启动中',init:'执行中',step:'执行中',submitted:'待复核',accepted:'已验收',
   failed:'未完成',rejected:'验收未通过',unknown:'状态未知',future:'未启动'}
 const paths = {
+  spark:'M12 2v20M3 7l18 10M3 17L21 7',
+  clock:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2',
+  audit:'M12 2L3 6v6q0 6 9 10 9-4 9-10V6zM8 12l3 3 5-6',
+  layers:'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+  terminal:'M3 4h18v16H3zM7 9l3 3-3 3m6 0h4',
+  sun:'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2',
+  moon:'M20 15A9 9 0 0 1 9 3a9.5 9.5 0 1 0 11 12Z',
+  monitor:'M2 4h20v13H2zM12 17v4M8 21h8',
+  pulse:'M1 12h6l3-8 4 16 3-8h6',
+  reload:'M21 4v6h-6M3 20v-6h6M21 10a9 9 0 0 0-17-2M3 14a9 9 0 0 0 17 2',
   tree:'M2 9h6v6H2zM16 3h6v6h-6zM16 15h6v6h-6zM8 12h4m4-6h-4v12h4',
   layout:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   search:'M17 17l5 5M19 11a8 8 0 1 0-16 0 8 8 0 1 0 16 0',
@@ -29,6 +39,9 @@ const summarize=(task,runs)=>{
 }
 const app=Vue.createApp({
   data:()=>({live:seed.live,offline:false,rows:parse(seed.runs),task:seed.runs.at(-1)?.task,
+    lookup:'',theme:'Light',paused:false,showRecent:true,windowSize:20,
+    modules:[['执行概况','查看任务评分、策略与每轮用量','pulse'],['节点画布','追踪委派关系与执行记录','tree'],['执行时间轴','对照并行执行与验收等待','bars'],['历史任务','按任务类型和评分状态筛选','clock']],
+    policies:[['terminal','Codex','拆分任务，逐轮验收','主控'],['spark','Antigravity','执行已接入的委派','执行'],['audit','模型选择','按任务类型评分，主控确认','建议']],
     screen:'home',detail:false,collapsed:innerWidth<1080,filter:'',scope:'全部',ranks:seed.rankings,traceZoom:1,
     tokens:[['input_tokens','输入'],['output_tokens','输出'],['thinking_tokens','思考'],['cache_read_tokens','缓存读取'],['total_tokens','总计']],
     dimensions:[['quality','交付质量',50],['speed','时效',20],['rework','返工控制',15],['economy','用量节约',15]],
@@ -43,7 +56,14 @@ const app=Vue.createApp({
       }
       return [...groups].reverse().map(([name,rs])=>summarize(name,rs))
     },
-    recent(){return this.summaries.slice(0,20)},
+    recent(){return this.summaries.slice(0,this.windowSize)},
+    found(){return this.summaries.filter(a=>(a.task+' '+(a.report?.category||'')).toLowerCase().includes(this.lookup.trim().toLowerCase()))},
+    coverage(){const runs=this.recent.flatMap(a=>a.runs);return runs.filter(r=>usage(r)?.total_tokens!=null).length/(runs.length||1)},
+    trend(){
+      const series=this.graded.slice().reverse()
+      return series.map((a,i)=>({a,x:series.length===1?160:10+i*300/(series.length-1),y:54-a.report.score*.46}))
+    },
+    quick(){return [['clock',this.metrics[1][1],'平均跨度'],['audit',this.metrics[3][1],'零返工率'],['layers',this.recent.length,'任务数'],['tree',this.recent.reduce((v,a)=>v+a.runs.length,0),'委派轮次']]},
     graded(){return this.recent.filter(a=>a.report)},
     active(){return this.summaries.find(a=>a.task===this.task)},
     report(){return this.active?.report},
@@ -65,7 +85,7 @@ const app=Vue.createApp({
     },
     lanes(){
       const bars=(a,b,background)=>({left:this.pct(a),width:this.pct(this.first+b-a),background})
-      const list=[{title:'Codex · 主控',sub:'已观测任务跨度',index:0,depth:0,bars:[bars(this.first,this.at,'#8ea6ed')],events:[]}]
+      const list=[{title:'Codex · 主控',sub:'已观测任务跨度',index:0,depth:0,bars:[bars(this.first,this.at,'var(--faint)')],events:[]}]
       this.nodes.slice(1).forEach((n,i)=>{
         list.push({title:n.name,sub:'Antigravity · '+n.label,index:i+1,depth:1,bars:n.bars,events:[]})
         n.rounds.forEach((r,j)=>{
@@ -105,7 +125,7 @@ const app=Vue.createApp({
           x:488,y:i*246,...this.offsets[i+1]}
       })
       const accepted=children.filter(n=>n.state==='accepted').length
-      return [{name:'',label:'主控',color:'#284cd5',note:accepted+' / '+children.length+' 项分工已验收',
+      return [{name:'',label:'主控',color:'var(--ink)',note:accepted+' / '+children.length+' 项分工已验收',
         x:0,y:123*(children.length-1),...this.offsets[0]},...children]
     },
     stats(){
@@ -124,7 +144,7 @@ const app=Vue.createApp({
       return this.nodes.slice(1).map((n,i)=>{
         const forward=n.x>root.x,a=root.x+(forward?268:0),b=root.y+79,c=n.x+(forward?0:268),d=n.y+79,m=(a+c)/2
         return {path:'M'+a+' '+b+' C'+m+' '+b+' '+m+' '+d+' '+c+' '+d,end:{x:c,y:d},
-          color:this.panel&&this.chosen===i+1?'#426aeb':'#afc0da',dash:n.round?'':'6 5'}
+          color:this.panel&&this.chosen===i+1?'var(--ink)':'var(--line2)',dash:n.round?'':'6 5'}
       })
     }
   },
@@ -135,7 +155,17 @@ const app=Vue.createApp({
     pct(ms){return (ms-this.first)*100/(this.last-this.first||1)+'%'},
     traceSeek(e){const rect=e.currentTarget.getBoundingClientRect();this.seek(Math.round(this.first+(this.last-this.first)*(e.clientX-rect.left)/rect.width))},
     firstChoice(r){return this.ranks.find(x=>x.category===r.category&&x.eligible)===r},
-    go(screen){this.latest();this.screen=screen;this.detail=false;this.query=''},
+    setTheme(v){
+      this.theme=v
+      document.documentElement.dataset.theme=v.toLowerCase()
+    },
+    searchTasks(){this.go('history');this.filter=this.lookup;this.lookup=''},
+    navigate(k){
+      if(k===3)return this.go('history')
+      this.openTask(this.task)
+      if(k>0){this.tab(true);this.view=k-1}
+    },
+    go(screen){if(innerWidth<=670)this.collapsed=true;this.filter='';this.scope='全部';this.latest();this.screen=screen;this.detail=false;this.query=''},
     openTask(task){this.go('task');this.task=task;this.reset();this.view=0;this.traceZoom=1},
     tab(open){this.latest();this.detail=open;this.query='';if(open)this.view=0},
     inspectRun(r){this.tab(true);this.pick(this.names.indexOf(r.work)+1);this.round=r.run},
@@ -187,7 +217,10 @@ const app=Vue.createApp({
         if(this.at>=this.last)this.stop()
       },100)
     },
-    async refresh(){
+    async refresh(manual=false){
+      if(!manual && this.paused)return
+      if(this.fetching)return
+      this.fetching=true
       try{
         const res=await fetch('/events',{signal:AbortSignal.timeout(3000)})
         if(!res.ok)throw Error()
@@ -199,7 +232,7 @@ const app=Vue.createApp({
           if(!this.tasks.includes(this.task)){this.task=this.tasks[0];this.reset()}
         }
       }catch{this.offline=true}
-      setTimeout(()=>this.refresh(),1000)
+      this.fetching=false
     }
   },
   watch:{
@@ -215,7 +248,13 @@ const app=Vue.createApp({
       this.observer.observe(this.$refs.area)
     })
     this.observe()
-    if(this.live)this.refresh()
+    this.setTheme(this.theme)
+    document.addEventListener('keydown',e=>{
+      if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){
+        e.preventDefault();this.collapsed=false;this.$nextTick(()=>this.$refs.lookup.focus())
+      }
+    })
+    if(this.live){this.refresh();setInterval(()=>this.refresh(),1000)}
   }
 })
 app.component('icon',{props:['name'],data:()=>({paths}),template:'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="paths[name]"/></svg>'})
