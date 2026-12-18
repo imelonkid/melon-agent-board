@@ -37,6 +37,7 @@
           :style="{left:n.x+'px',top:n.y+'px'}" @click="$event.detail===0 && pick(k)">
           <div class="line"><brand :root="!k"></brand><b>{{k?'Antigravity':'Codex'}}</b><span class="tag push" :style="{color:n.color}"><i></i>{{n.label}}</span></div>
           <h2>{{k?n.name:'委派与验收'}}</h2>
+          <div v-if="k" class="model" :title="model(n.rounds.at(-1))">模型 · {{model(n.rounds.at(-1))}}</div>
           <div class="muted">{{n.note}}</div>
           <div class="line bottom"><span>{{k?'R'+n.round+'　·　'+n.count+' 条事件':names.length+' 项分工'}}</span><time class="push">{{k?duration(n.elapsed):total+' 条事件'}}</time></div>
         </button>
@@ -51,7 +52,7 @@
       <button class="row" v-for="(n,k) in nodes.slice(1)" :class="{on:chosen===k+1}" @click="pick(k+1)">
         <b>{{n.name}}</b><span :style="{color:n.color}">{{n.label}}</span>
         <div v-if="view===1" class="track"><span v-for="bar in n.bars" :style="bar"></span></div>
-        <small v-else>{{n.note}}</small><time>{{duration(n.elapsed)}}</time>
+        <small v-else class="model">模型 · {{model(n.rounds.at(-1))}}</small><time>{{duration(n.elapsed)}}</time>
       </button>
     </div>
   </div>
@@ -62,6 +63,8 @@
     <template v-if="chosen&&node.round">
       <div class="rounds"><button v-for="(r,i) in node.rounds" :class="{on:r.run===current.run}" @click="round=r.run">R{{i+1}}</button></div>
       <div class="details">
+        <p>模型 <b class="model-name">{{model(current)}}</b></p>
+        <small v-if="current.events.some(e=>e.selected_model)" class="source">来源为 AGY CLI 选择，服务端实际路由未确认。</small>
         <p>执行结果<b>{{result(current)}}</b></p><p>主控验收<b>{{verdict(current)}}</b></p>
         <p>执行耗时<b>{{duration(elapsed(current))}}</b></p>
         <p>运行 ID <code :title="current.run">{{current.run.slice(0,12)}}…</code></p>

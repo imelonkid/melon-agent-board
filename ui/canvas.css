@@ -48,6 +48,12 @@ nav .on{font-weight:600}
 .tag{font-size:12px;background:color-mix(in srgb,currentColor 9%,white);border-radius:6px;padding:5px 8px;gap:5px}
 .tag i{width:6px;height:6px}
 .bottom{margin-top:13px;padding-top:9px;border-top:1px solid #eef1f7;color:var(--muted);font-size:12px}
+.model{font-size:12px;color:#42557a;overflow:hidden;text-overflow:ellipsis}
+.node:has(.model) h2{margin:7px 0 3px}
+.node:has(.model) .muted{font-size:12px;margin-top:3px}
+.node:has(.model) .bottom{margin-top:7px;padding-top:6px}
+.model-name{max-width:78%;overflow-wrap:anywhere;text-align:right}
+.source{font-size:11px;line-height:1.6}
 .node h2{max-width:100%;margin:11px 0 4px}
 aside{width:328px;background:white;border-left:1px solid var(--border);overflow:auto;padding:16px 23px;z-index:3}
 .identity{margin-top:12px}.rounds{display:flex;gap:5px;flex-wrap:wrap;margin:12px 0}.rounds button{font-size:12px;padding:5px 10px}

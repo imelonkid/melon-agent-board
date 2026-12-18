@@ -45,6 +45,17 @@ class ObserverTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             board.review(self.db, run["run"], "rejected")
 
+    def test_model_per_round(self):
+        for name in ("Gemini Test (High)", None, "hidden/path"):
+            self.feed([dict(event="init"), dict(event="result", status="SUCCESS",
+                       outcome="待复核", exit_code=0, selected_model=name)])
+        first, old, invalid = board.history(self.db)
+        board.review(self.db, first["run"], "accepted")
+        events = board.history(self.db)[0]["events"]
+        self.assertEqual(events[-2]["selected_model"], "Gemini Test (High)")
+        for event in (events[0], events[-1], old["events"][-1], invalid["events"][-1]):
+            self.assertNotIn("selected_model", event)
+
     def test_late_review(self):
         for run in ("old", "new"):
             board.append(self.db, ("T", "A", run), "submitted")

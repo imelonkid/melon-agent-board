@@ -70,6 +70,7 @@ const app=Vue.createApp({
     }
   },
   methods:{
+    model:r=>r ? done(r)?.selected_model || (done(r)?'未记录':'待上报') : '—',
     color:k=>palette[k],
     eventName:e=>({start:'开始委派',init:'会话初始化',step:e.tool||'步骤更新',submitted:'提交结果 · 待复核'}[e.kind]||labels[e.kind]),
     stamp:n=>new Date(n-new Date(n).getTimezoneOffset()*60000).toISOString().replace('T',' ').slice(0,23),

@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS events (
   run TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT NOT NULL,
   at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+CREATE TABLE IF NOT EXISTS model_choices (seq INTEGER PRIMARY KEY, label TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS run_events ON events(run,seq);
 """
 UI = Path(__file__).resolve().parent / "ui"
@@ -28,10 +29,12 @@ def connect(path):
     return db
 
 
-def append(db, key, kind, tool=""):
+def append(db, key, kind, tool="", selected_model=None):
     with db:
-        db.execute("INSERT INTO events(task,work,run,kind,tool) VALUES(?,?,?,?,?)",
+        event = db.execute("INSERT INTO events(task,work,run,kind,tool) VALUES(?,?,?,?,?)",
                    (*key, kind, tool))
+        if selected_model:
+            db.execute("INSERT INTO model_choices VALUES(?,?)", (event.lastrowid, selected_model))
 
 
 def capture(path, task, work, command):
@@ -40,6 +43,7 @@ def capture(path, task, work, command):
     db = None
     outcome = None
     initialized = False
+    selected_model = None
     try:
         db = connect(path)
         append(db, key, "start")
@@ -52,7 +56,7 @@ def capture(path, task, work, command):
         nonlocal db
         if db is not None:
             try:
-                append(db, key, kind, tool)
+                append(db, key, kind, tool, selected_model if kind in ("submitted", "failed") else None)
             except sqlite3.Error as exc:
                 print("采集中断", type(exc).__name__, file=sys.stderr)
                 db.close()
@@ -78,6 +82,9 @@ def capture(path, task, work, command):
                     tool = data.get("tool")
                     record("step", tool if tool in ("read_file", "list_dir", "grep_search") else "")
                 elif event == "result":
+                    label = data.get("selected_model")
+                    if isinstance(label, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,79}", label):
+                        selected_model = label
                     outcome = (initialized and data.get("status") == "SUCCESS"
                                and data.get("outcome") == "待复核" and data.get("exit_code") == 0)
                 elif event == "error":
@@ -104,10 +111,13 @@ def review(db, run, decision):
 
 def history(db):
     runs = {}
-    for task, work, run, kind, tool, at in db.execute(
-            "SELECT task,work,run,kind,tool,at FROM events ORDER BY seq"):
+    for task, work, run, kind, tool, at, model in db.execute(
+            "SELECT task,work,run,kind,tool,at,label FROM events LEFT JOIN model_choices USING(seq) ORDER BY seq"):
         runs.setdefault(run, dict(task=task, work=work, run=run, events=[]))
-        runs[run]["events"].append(dict(kind=kind, tool=tool, at=at))
+        event = dict(kind=kind, tool=tool, at=at)
+        if model:
+            event["selected_model"] = model
+        runs[run]["events"].append(event)
     return list(runs.values())
 
 
