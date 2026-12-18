@@ -11,16 +11,13 @@
     <button v-for="a in found" @click="openTask(a.task);lookup=''">{{a.task}}</button>
     <small v-if="!found.length">没有匹配的任务</small>
   </div>
-  <small class="groupTitle">Main</small>
-  <button :class="{on:screen==='home'}" @click="go('home')"><icon name="layout"></icon>总览</button>
-  <button :class="{on:screen==='history'}" @click="go('history')"><icon name="clock"></icon>历史任务 <small class="push counter">{{tasks.length}}</small></button>
-  <button v-if="tasks.length" :class="{on:screen==='task'&&!detail}" @click="navigate(0)"><icon name="layers"></icon>执行概况</button>
-  <button v-if="tasks.length" :class="{on:detail&&view===0}" @click="navigate(1)"><icon name="tree"></icon>节点画布</button>
-  <button v-if="tasks.length" :class="{on:detail&&view===1}" @click="navigate(2)"><icon name="bars"></icon>执行时间轴</button>
-  <button @click="go('history');filter='';scope='待评分'"><icon name="audit"></icon>待评分 <small class="push counter">{{summaries.filter(a=>!a.report).length}}</small></button>
-  <div class="recentBox">
-    <button class="recentTitle" @click="showRecent=!showRecent">最近任务<span class="push">{{showRecent?'⌄':'›'}}</span></button>
-    <template v-if="showRecent"><button v-for="a in summaries.slice(0,6)" :class="{current:screen==='task'&&a.task===task}" @click="openTask(a.task)"><i :style="{color:a.color}"></i><span>{{a.task}}</span><time class="push">{{stamp(a.first).slice(11,16)}}</time></button></template>
+  <small class="groupTitle">工作台</small>
+  <button class="navitem" v-for="m in menu" :class="{on:screen===m[0]||(screen==='task'&&m[0]==='history')}" @click="go(m[0])">
+    <icon :name="m[2]"></icon>{{m[1]}}<small v-if="m[0]==='history'" class="push counter">{{tasks.length}}</small>
+  </button>
+  <div class="recentBox" v-if="focusTasks.length">
+    <button class="recentTitle" @click="showRecent=!showRecent">待跟进 · {{focusTasks.length}}<span class="push">{{showRecent?'⌄':'›'}}</span></button>
+    <template v-if="showRecent"><button v-for="a in focusTasks.slice(0,6)" @click="openTask(a.task);tab(true)"><i :style="{color:a.color}"></i><span>{{a.task}}</span><time class="push">{{a.state}}</time></button></template>
   </div>
   <div class="rail-foot">
     <div class="line local"><span class="mark"><icon name="terminal"></icon></span><div><b>Codex</b><small>主控 · 本地委派</small></div><span class="push pill">{{live?'本机':'离线'}}</span></div>
@@ -30,116 +27,138 @@
 <div class="workspace">
 <header>
   <button title="折叠菜单" class="box" @click="collapsed=!collapsed"><icon name="panel"></icon></button>
-  <button v-if="screen!=='home'" @click="go(screen==='task'?'history':'home')" class="box">‹　{{screen==='task'?'历史任务':'总览'}}</button>
+  <button v-if="screen!=='home'" @click="screen==='task'?returnToTasks():go('home')" class="box">‹　{{screen==='task'?'任务中心':'总览'}}</button>
   <b v-if="screen==='task'">{{task}}</b>
   <span class="sync" :class="{down:offline,quiet:!live||paused}"><i></i>{{offline?'连接中断':!live?'SNAPSHOT':paused?'PAUSED':'LIVE'}}</span>
   <div class="push"></div>
   <label class="search push" v-if="detail"><icon name="search"></icon><input placeholder="搜索分工" v-model="query" @keydown.enter="find" @keydown.esc="query=''">
     <div v-if="query" class="matches"><button v-for="name in matches" @click="find(name)">{{name}}</button><small v-if="!matches.length">无匹配分工</small></div>
   </label>
-  <template v-if="screen==='home'">
-    <button class="box" @click="go('history')"><icon name="clock"></icon>历史任务</button>
-    <button class="solid" v-if="recent.length" @click="openTask(recent[0].task)"><icon name="audit"></icon>最新任务</button>
-  </template>
+  <button class="box liveSwitch" v-if="live&&!detail" @click="paused=!paused">1s 实时刷新 <code>{{paused?'OFF':'ON'}}</code></button>
   <button class="box" v-if="live" title="立即刷新" @click="refresh(true)"><icon name="reload"></icon></button>
   <button class="box" v-if="detail" title="切换详情" @click="panel=!panel"><icon name="panel"></icon></button>
 </header>
 <div class="scroll" v-if="screen!=='task'" :key="screen">
 <div class="wrap">
+<div class="line pageTitle">
+  <div><h1>{{menu.find(m=>m[0]===screen)[1]}}</h1><small>{{subtitle}}</small></div>
+  <button v-if="screen==='home'&&focusTasks.length" class="solid push" @click="center('待跟进')">查看待跟进 · {{focusTasks.length}}　›</button>
+  <div class="segments push" v-if="screen==='analysis'&&summaries.length>5"><button v-for="n in ranges" :class="{selected:windowSize===n}" @click="windowSize=n">{{n===0?'全部':'近 '+n+' 次'}}</button></div>
+</div>
 <template v-if="screen==='home'">
-<div class="line options">
-  <div class="segments"><button v-for="n in [20,10,5]" @click="windowSize=n" :class="{selected:windowSize===n}">最近 {{n}} 次</button></div>
-  <button v-if="live" class="box push" @click="paused=!paused"><i :class="{off:paused}"></i>1s 实时刷新 <code>{{paused?'OFF':'ON'}}</code></button>
-  <small v-else class="push">离线快照</small>
-</div>
-<div class="dashboard">
-<div class="leftGrid">
-  <div class="line blockTitle"><icon name="pulse"></icon>核心执行指标<small class="push">已评分 {{graded.length}} / {{recent.length}}</small></div>
-  <div class="metrics">
-    <article class="metric">
-      <div class="line"><b>平均任务分</b><span class="tile push"><icon name="pulse"></icon></span></div>
-      <div class="micro">TASK SCORE</div>
-      <strong>{{metrics[0][1]}}<small> / 100</small></strong>
-      <small>{{metrics[0][2]}} · {{trend.length?'按执行顺序':'等待评分'}}</small>
-      <svg class="trend" viewBox="0 0 320 62" preserveAspectRatio="none" v-if="trend.length">
-        <path v-for="n in 31" :d="'M'+(n*10)+' 14v44'" stroke="var(--line)"/>
-        <polyline :points="trend.map(v=>v.x+','+v.y).join(' ')" stroke="var(--sub)" stroke-width="1.6" fill="none"/>
-        <circle v-for="v in trend" :cx="v.x" :cy="v.y" r="4" stroke="var(--paper)" stroke-width="2" fill="var(--ink)" @click="openTask(v.a.task)"><title>{{v.a.task}} · {{v.a.report.score}}</title></circle>
-      </svg>
-    </article>
-    <article class="metric">
-      <div class="line"><b>委派 Token</b><span class="tile push"><icon name="bars"></icon></span></div>
-      <div class="micro">TOKEN USAGE</div>
-      <strong>{{metrics[2][1]}}</strong>
-      <small>{{metrics[2][2]}} · 不含主控</small>
-      <div class="meter" :title="metrics[2][2]"><span v-for="n in 36" :class="{lit:n<=Math.round(36*coverage)}"></span></div>
-    </article>
-  </div>
-  <div class="line blockTitle modules"><icon name="layers"></icon>工作模块<button class="push" @click="go('history')">查看历史任务　›</button></div>
-  <div class="tiles">
-    <button class="module" v-for="(m,k) in modules" :disabled="!tasks.length&&k!==3" @click="navigate(k)">
-      <div class="art">
-        <span class="tile"><icon :name="m[2]"></icon></span>
-        <svg viewBox="0 0 180 94" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round">
-          <g v-if="k===0">
-            <path d="M28 75h126" stroke="var(--line2)"/><path d="M46 74L71 51L96 51L127 26V74Z" fill="currentColor" opacity=".09" stroke="none"/>
-            <path d="M46 74L71 51L96 51L127 26V12l16 5-16 4"/><path d="M96 51v23" stroke-dasharray="3 4" opacity=".4"/>
-            <circle cx="71" cy="51" r="4" fill="var(--paper)"/><circle cx="96" cy="51" r="4" fill="var(--paper)"/><circle cx="127" cy="26" r="3" fill="var(--ink)"/>
-          </g>
-          <g v-if="k===1">
-            <path d="M42 22L90 47L138 22M42 72L90 47L138 72" opacity=".4"/>
-            <circle v-for="p in [[42,22],[42,72],[138,22],[138,72]]" :cx="p[0]" :cy="p[1]" r="6" fill="var(--paper)"/>
-            <rect x="72" y="29" width="36" height="36" rx="9" fill="var(--paper)"/>
-            <path d="M90 37L93 44L100 47L93 50L90 57L87 50L80 47L87 44Z" fill="var(--accent)" stroke="none"/>
-          </g>
-          <g v-if="k===2">
-            <path d="M32 20H150M32 75H150M54 16V80M89 16V80M124 16V80" stroke="var(--line2)" stroke-dasharray="2 4"/>
-            <rect x="35" y="25" width="48" height="9" rx="4" fill="var(--paper)"/><rect x="60" y="43" width="56" height="9" rx="4" fill="currentColor"/><rect x="96" y="61" width="47" height="9" rx="4" fill="var(--paper)"/>
-          </g>
-          <g v-if="k===3">
-            <ellipse cx="90" cy="78" rx="50" ry="6" fill="currentColor" opacity=".08" stroke="none"/>
-            <path d="M45 26Q68 20 90 30Q112 20 135 26V68Q112 62 90 72Q68 62 45 68Z" fill="var(--paper)" stroke="var(--line2)"/>
-            <path d="M90 30V72M55 39h22M55 48h17M55 57h20M101 48h21M101 57h15" opacity=".55"/>
-            <circle cx="134" cy="25" r="14" fill="var(--paper)"/><path d="M134 17V25L140 28"/>
-          </g>
-        </svg>
-      </div>
-      <b>{{m[0]}}</b><small>{{m[1]}}</small><div class="line link"><span>{{k===3?tasks.length+' 个任务':task||'等待委派'}}</span><span class="push">查看　›</span></div>
+  <article class="workNow" v-if="focusTasks.length">
+    <div class="line blockTitle"><icon name="pulse"></icon>当前任务 <small>按最近事件排序</small></div>
+    <button v-for="a in focusTasks.slice(0,5)" class="workrow" @click="openTask(a.task);tab(true)">
+      <span class="tag" :style="{color:a.color}">{{a.state}}</span><b>{{a.task}}</b>
+      <small>{{a.pending.map(r=>r.work+' · '+stateLabel(r)).join('　')}}</small>
+      <time class="push">{{stamp(a.last).slice(11,19)}}</time> ›
     </button>
-  </div>
-</div>
-<div class="rightGrid">
-  <div class="line blockTitle"><icon name="audit"></icon>代理策略<small class="push">Agent Policy</small></div>
-  <article class="policy">
-    <div class="line policyRow" v-for="r in policies"><span class="tile"><icon :name="r[0]"></icon></span><div><b>{{r[1]}}</b><small>{{r[2]}}</small></div><span class="pill push">{{r[3]}}</span></div>
-    <div class="line subhead">模型建议<small class="push">全部任务</small></div>
-    <div class="candidate" v-for="r in ranks">
-      <div class="line"><b>{{r.category}}</b><small class="push">{{r.samples}} 个样本</small></div>
-      <div class="line"><span>{{r.model}}</span><b class="push">{{r.score}}</b></div>
-      <small>{{r.eligible?(firstChoice(r)?'优先建议':'备选'):'积累样本'}} · 满 3 个独立任务后参与推荐</small>
-    </div>
-    <small v-if="!ranks.length">暂无可归因的模型评分</small>
-    <div class="line subhead">近期概况<small class="push">Quick Stats</small></div>
-    <div class="quick"><div v-for="s in quick" class="line"><span class="tile"><icon :name="s[0]"></icon></span><div><b>{{s[1]}}</b><small>{{s[2]}}</small></div></div></div>
   </article>
-  <div class="line blockTitle modules"><icon name="bars"></icon>近期评分</div>
-  <article class="ratings"><button v-for="a in graded.slice(0,5)" @click="openTask(a.task)"><span>{{a.task}}</span><b class="push">{{a.report.score}}</b></button><small v-if="!graded.length">等待主控结项</small></article>
-</div>
-</div>
+  <div class="metrics">
+    <article class="metric" v-for="(m,i) in homeMetrics"><div class="line"><b>{{m[0]}}</b><span class="tile push"><icon :name="['pulse','audit','clock','layers'][i]"></icon></span></div><strong>{{m[1]}}</strong><small>{{m[2]}}</small></article>
+  </div>
+  <div class="dashboard">
+    <article class="plot">
+      <div class="line blockTitle"><icon name="pulse"></icon>近期委派表现
+        <div class="segments push"><button v-for="(name,i) in ['任务评分','耗时']" :class="{selected:plotMode===i}" @click="plotMode=i">{{name}}</button></div>
+      </div>
+      <template v-if="series.length">
+        <small>{{plotMode?'首个启动至最后记录，包含验收等待':'主控评分 · 满分 100'}}　·　按启动时间排列</small>
+        <div class="plotArea">
+          <div class="gridLine" v-for="n in [0,1,2,3,4]" :style="{bottom:n*25+'%'}"><time>{{plotMode?duration(n*ceiling/4):n*25}}</time></div>
+          <svg viewBox="0 0 100 100" preserveAspectRatio="none">
+            <polygon v-if="series.length>1" :points="series[0].x+',100 '+points+' '+series.at(-1).x+',100'" fill="var(--faint)" opacity=".08"/>
+            <polyline :points="points" fill="none" stroke="var(--sub)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
+          </svg>
+          <button v-for="v in series" class="point" @click="openTask(v.a.task)" :title="v.a.task+' · '+v.text" :style="{left:v.x+'%',top:v.y+'%'}"><b v-if="series.length<=6">{{v.text}}</b></button>
+          <span v-for="v in series.filter((v,i)=>series.length<=5||!i||i===series.length-1)" class="plotLabel" :style="{left:v.x+'%'}">{{v.a.task}}</span>
+        </div>
+      </template>
+      <p v-else>暂无已评分任务。</p>
+    </article>
+    <article class="decision">
+      <div class="line blockTitle"><icon name="tree"></icon>当前代理策略<button class="push" @click="go('policy')">查看依据　›</button></div>
+      <div class="flow line"><b>Codex</b> → <b>Antigravity</b> → <b>Codex</b></div>
+      <small>主控分派　·　按分工执行　·　逐轮验收</small>
+      <template v-if="leadRank">
+        <div class="line pitch"><b>{{leadRank.category}}</b><span class="push tag" :class="leadRank.eligible?'good':'waiting'">{{leadRank.eligible?'优先建议':'样本不足'}}</span></div>
+        <div class="line"><span>{{leadRank.model}}</span><b class="push">{{leadRank.score}} 分</b></div>
+        <small>{{leadRank.samples}} 个独立样本{{leadRank.eligible?' · 由主控确认选择':' · 还需 '+(3-leadRank.samples)+' 个才参与推荐'}}</small>
+      </template>
+      <p v-else>尚无已评分且记录模型的运行。保留主控选择。</p>
+    </article>
+  </div>
 </template>
-<div class="line headline" v-else><h1>历史任务</h1><small class="push">按首次启动时间倒序</small></div>
-<article class="history" :class="{recentTable:screen==='home'}">
-<div class="line"><b>{{screen==='home'?'最近任务':'全部执行记录'}}</b>
-<button v-if="screen==='home'" class="push" @click="go('history')">全部历史 →</button>
-<template v-else><input class="push filter" placeholder="搜索任务或类型" v-model="filter"><select v-model="scope" aria-label="评分状态"><option>全部</option><option>已评分</option><option>待评分</option></select></template></div>
+<template v-if="screen==='policy'">
+  <article class="rules">
+    <div class="line blockTitle"><icon name="tree"></icon>当前执行规则<span class="tag quiet push">建议模式</span></div>
+    <div class="steps"><div v-for="(v,i) in rules"><small>0{{i+1}}</small><b>{{v[0]}}</b><p>{{v[1]}}</p></div></div>
+  </article>
+  <div class="line blockTitle"><icon name="layers"></icon>按任务类型选择模型<small class="push">全部已评分任务</small></div>
+  <article v-for="group in policies" class="rule">
+    <div class="line"><b>{{group.name}}</b><small>已评分 {{group.total}} 次</small><span class="tag push" :class="group.winner?'good':'waiting'">{{group.winner?'有可用建议':'保持主控选择'}}</span></div>
+    <p>{{group.winner?'当前建议 '+group.winner.agent+' · '+group.winner.model+'，合格组合中平均分最高。':'尚无组合达到 3 个独立任务。暂不建议更换模型。'}}</p>
+    <div class="hscroll" v-if="group.options.length">
+      <div class="policyGrid head"><span>执行者与模型</span><span>独立任务</span><span>平均分</span><span>采样进度</span><span>建议</span></div>
+      <button v-for="r in group.options" class="policyGrid" @click="evidence(r)">
+        <span>{{r.agent}} · {{r.model}}</span><b>{{r.samples}}</b><b>{{r.score}}</b>
+        <span class="progress"><span :style="{width:Math.min(100,100*r.samples/3)+'%'}"></span></span>
+        <span>{{!r.eligible?'积累样本':firstChoice(r)?'优先':'备选'}}　›</span>
+      </button>
+    </div>
+    <button class="box" @click="center('已评分');category=group.name">查看同类任务　›</button>
+  </article>
+  <article v-if="!policies.length">完成首个任务评分后，将按任务类型汇总模型表现。</article>
+  <p class="note">同一任务中，同一模型的多轮得分先取平均，再按不同任务等权计算。缺少模型名的记录不参与排名。模型名来自 CLI 选择。</p>
+</template>
+<template v-if="screen==='analysis'">
+  <div class="line blockTitle"><icon name="pulse"></icon>交付与效率<small class="push">已评分 {{graded.length}} / {{recent.length}}</small></div>
+  <div class="metrics">
+    <article class="metric" v-for="m in [metrics[0],passMetric,metrics[1],metrics[3]]"><b>{{m[0]}}</b><strong>{{m[1]}}</strong><small>{{m[2]}}</small></article>
+  </div>
+  <article class="analysisPanel">
+    <div class="line blockTitle"><icon name="bars"></icon>委派用量<small class="push">{{metrics[2][2]}}</small></div>
+    <div class="breakdown">
+      <div v-for="item in usageStats"><small>{{item[0]}} Token</small><strong>{{num(item[1])}}</strong><small>{{item[2]}} 轮已上报</small></div>
+    </div>
+    <div class="line coverageLabel">用量覆盖率 <b>{{Math.round(coverage*100)}}%</b><div class="progress"><span :style="{width:coverage*100+'%'}"></span></div></div>
+    <small>总量取 CLI 汇总，不叠加可能重复的思考与缓存。主控用量未计入。{{savings}}</small>
+  </article>
+  <article class="analysisPanel">
+    <div class="line blockTitle"><icon name="layers"></icon>分模型表现<small class="push">Antigravity · 本期记录</small></div>
+    <div class="hscroll">
+      <div class="compare head"><span>CLI 模型</span><span>任务数</span><span>执行轮次</span><span>平均执行耗时</span><span>已报 Token</span><span>模型分</span></div>
+      <button class="compare" v-for="r in models" @click="center();modelFilter=r.name;periodOnly=true"><span>{{r.name}}</span><span>{{r.tasks}}</span><span>{{r.count}}</span><span>{{r.avg}}</span><span>{{num(r.tokens)}} <small>({{r.known}}/{{r.count}})</small></span><b>{{r.score}}　›</b></button>
+    </div>
+    <p class="note">执行耗时只统计有结束记录的轮次，模型分按独立任务平均。未记录模型的任务不参与模型评分。</p>
+  </article>
+</template>
+<article v-if="screen==='home'||screen==='history'" class="history" :class="{recentTable:screen==='home'}">
+<div class="line" v-if="screen==='home'"><icon name="clock"></icon><b>最近已验收</b><button class="push" @click="center()">全部任务　›</button></div>
+<template v-else>
+  <div class="filterBar line">
+    <button v-if="scope==='待跟进'" class="on" @click="scope='全部'">待跟进 ×</button>
+    <button v-for="s in scopes" :class="{on:s===scope}" @click="scope=s">{{s}} <small>{{summaries.filter(a=>inScope(a,s)).length}}</small></button>
+  </div>
+  <div class="line fields">
+    <label class="sideSearch line"><icon name="search"></icon><input class="filter" placeholder="搜索任务或分工" v-model="filter"></label>
+    <select aria-label="评分状态" v-model="grading"><option value="全部">全部评分状态</option><option>已评分</option><option>待评分</option></select>
+    <select aria-label="任务类型" v-model="category"><option value="">全部类型</option><option v-for="v in categories">{{v}}</option></select>
+    <select aria-label="执行模型" v-model="modelFilter"><option value="">全部模型</option><option v-for="v in modelNames">{{v}}</option></select>
+    <button v-if="periodOnly" @click="periodOnly=false">本期 ×</button>
+    <button class="push" @click="center()">重置筛选</button>
+  </div>
+</template>
 <div class="hscroll">
-<div class="hist head"><span>任务 / 启动时间</span><span>类型</span><span>分工状态</span><span>跨度</span><span>委派 token</span><span>返工</span><span>任务分</span></div>
+<div class="hist head"><span>任务 / 启动时间</span><span>类型</span><span>委派模型</span><span>分工状态</span><span>跨度</span><span>委派 Token</span><span>返工</span><span>任务分</span></div>
 <button class="hist" v-for="a in shown" @click="openTask(a.task)">
-<div><b>{{a.task}}</b><small>{{stamp(a.first).slice(0,19)}}</small></div><span>{{a.report?.category||'待分类'}}</span>
-<span class="tag" :style="{color:a.color}">{{a.state}}</span><time>{{duration(a.elapsed)}}</time>
-<div>{{num(a.tokens)}}<small v-if="a.covered<a.runs.length">{{a.covered}} / {{a.runs.length}} 轮上报</small></div>
-<span>{{a.report?.rework_runs.length??'—'}}</span><b class="blue">{{a.report?.score??'—'}}</b></button>
-<p v-if="!shown.length">暂无匹配任务</p>
+  <div><b>{{a.task}}</b><small>{{stamp(a.first).slice(0,19)}}</small></div><span>{{a.report?.category||'待分类'}}</span>
+  <div :title="a.models.join(' / ')">{{a.models[0]}}{{a.models.length>1?' +'+(a.models.length-1):''}}<small>{{a.runs.length}} 轮委派</small></div>
+  <span class="tag" :style="{color:a.color}">{{a.state}}</span><time>{{duration(a.elapsed)}}</time>
+  <div>{{num(a.tokens)}}<small v-if="a.covered<a.runs.length">{{a.covered}} / {{a.runs.length}} 轮上报</small></div>
+  <span>{{a.report?.rework_runs.length??'—'}}</span><b>{{a.report?.score??'—'}}</b>
+</button>
+<p v-if="!shown.length">{{screen==='home'?'暂无已验收任务':'没有匹配任务'}}</p>
 </div></article>
 </div></div>
 <template v-else-if="active">
