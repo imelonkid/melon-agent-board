@@ -14,11 +14,70 @@ const paths = {
 const parse = rows => rows.map(r=>({...r,events:r.events.map(e=>({...e,ms:Date.parse(e.at),work:r.work}))}))
 const done = r=>r.events.find(e=>['submitted','failed','unknown'].includes(e.kind))
 const status = r=>r.events.at(-1).kind
+const usage=r=>r && done(r)?.usage
+const num=v=>v==null?'—':v.toLocaleString('en-US')
+const duration=n=>[Math.floor(n/60000),Math.floor(n/1000)%60].map(v=>String(v).padStart(2,'0')).join(':')
+const summarize=(task,runs)=>{
+  const first=runs[0].events[0].ms
+  const elapsed=Math.max(...runs.map(r=>r.events.at(-1).ms))-first
+  const totals=runs.map(r=>usage(r)?.total_tokens).filter(v=>v!=null)
+  const latest=[...new Map(runs.map(r=>[r.work,status(r)])).values()]
+  const state=latest.every(k=>k==='accepted')?'已验收':latest.some(k=>['rejected','failed','unknown'].includes(k))?'需处理':latest.includes('submitted')?'待复核':'执行中'
+  const color={'已验收':palette.accepted,'需处理':palette.failed,'待复核':palette.submitted,'执行中':palette.init}[state]
+  return {task,runs,first,elapsed,state,color,covered:totals.length,
+    tokens:totals.length?totals.reduce((a,b)=>a+b):null,report:runs[0].assessment}
+}
 const app=Vue.createApp({
   data:()=>({live:seed.live,offline:false,rows:parse(seed.runs),task:seed.runs.at(-1)?.task,
+    screen:'home',detail:false,collapsed:innerWidth<1080,filter:'',scope:'全部',ranks:seed.rankings,traceZoom:1,
+    tokens:[['input_tokens','输入'],['output_tokens','输出'],['thinking_tokens','思考'],['cache_read_tokens','缓存读取'],['total_tokens','总计']],
+    dimensions:[['quality','交付质量',50],['speed','时效',20],['rework','返工控制',15],['economy','用量节约',15]],
     view:0,panel:innerWidth>850,chosen:1,round:null,query:'',cursor:null,speed:4,playing:false,
     offsets:{},x:0,y:0,z:1,w:0,h:0,drag:null}),
   computed:{
+    summaries(){
+      const groups=new Map()
+      for(const r of this.rows){
+        if(!groups.has(r.task))groups.set(r.task,[])
+        groups.get(r.task).push(r)
+      }
+      return [...groups].reverse().map(([name,rs])=>summarize(name,rs))
+    },
+    recent(){return this.summaries.slice(0,20)},
+    graded(){return this.recent.filter(a=>a.report)},
+    active(){return this.summaries.find(a=>a.task===this.task)},
+    report(){return this.active?.report},
+    shown(){
+      if(this.screen==='home')return this.recent.slice(0,5)
+      return this.summaries.filter(a=>(a.task+' '+(a.report?.category||'')).toLowerCase().includes(this.filter.trim().toLowerCase())&&
+        (this.scope==='全部'||(a.report?'已评分':'待评分')===this.scope))
+    },
+    metrics(){
+      const g=this.graded,n=g.length,rs=this.recent.flatMap(a=>a.runs)
+      const count=rs.filter(r=>usage(r)?.total_tokens!=null).length
+      const avg=f=>n?g.reduce((s,a)=>s+f(a),0)/n:null
+      return [
+        ['平均任务分',n?avg(a=>a.report.score).toFixed(1):'—',n+' 次主控评分'],
+        ['平均任务跨度',n?duration(avg(a=>a.elapsed)):'—','仅已评分任务'],
+        ['委派 token',count?num(this.recent.reduce((v,a)=>v+(a.tokens??0),0)):'—',count+' / '+rs.length+' 轮已上报'],
+        ['零返工率',n?Math.round(avg(a=>Number(!a.report.rework_runs.length))*100)+'%':'—',n?g.reduce((s,a)=>s+a.report.rework_runs.length,0)+' 次返工':'暂无评分']
+      ]
+    },
+    lanes(){
+      const bars=(a,b,background)=>({left:this.pct(a),width:this.pct(this.first+b-a),background})
+      const list=[{title:'Codex · 主控',sub:'已观测任务跨度',index:0,depth:0,bars:[bars(this.first,this.at,'#8ea6ed')],events:[]}]
+      this.nodes.slice(1).forEach((n,i)=>{
+        list.push({title:n.name,sub:'Antigravity · '+n.label,index:i+1,depth:1,bars:n.bars,events:[]})
+        n.rounds.forEach((r,j)=>{
+          const finish=done(r),end=finish?.ms??this.at,decision=r.events.at(-1)
+          const spans=[bars(r.events[0].ms,end,finish?.kind==='failed'?palette.failed:palette.init)]
+          if(finish?.kind==='submitted')spans.push(bars(end,['accepted','rejected'].includes(status(r))?decision.ms:this.at,'#edb252'))
+          list.push({title:'R'+(j+1)+' · '+duration(this.elapsed(r)),sub:num(usage(r)?.total_tokens)+' token',run:r.run,
+            depth:2,index:i+1,bars:spans,events:r.events.filter(e=>e.kind==='step'||['accepted','rejected','failed'].includes(e.kind))})
+        })
+      })
+      return list
+    },
     tasks(){return [...new Set(this.rows.map(r=>r.task))].reverse()},
     runs(){return this.rows.filter(r=>r.task===this.task)},
     names(){return [...new Set(this.runs.map(r=>r.work))]},
@@ -71,10 +130,19 @@ const app=Vue.createApp({
   },
   methods:{
     model:r=>r ? done(r)?.selected_model || (done(r)?'未记录':'待上报') : '—',
+    usage,num,
+    ordinal(r){return this.runs.filter(a=>a.work===r.work).indexOf(r)+1},
+    pct(ms){return (ms-this.first)*100/(this.last-this.first||1)+'%'},
+    traceSeek(e){const rect=e.currentTarget.getBoundingClientRect();this.seek(Math.round(this.first+(this.last-this.first)*(e.clientX-rect.left)/rect.width))},
+    firstChoice(r){return this.ranks.find(x=>x.category===r.category&&x.eligible)===r},
+    go(screen){this.latest();this.screen=screen;this.detail=false;this.query=''},
+    openTask(task){this.go('task');this.task=task;this.reset();this.view=0;this.traceZoom=1},
+    tab(open){this.latest();this.detail=open;this.query='';if(open)this.view=0},
+    inspectRun(r){this.tab(true);this.pick(this.names.indexOf(r.work)+1);this.round=r.run},
     color:k=>palette[k],
     eventName:e=>({start:'开始委派',init:'会话初始化',step:e.tool||'步骤更新',submitted:'提交结果 · 待复核'}[e.kind]||labels[e.kind]),
     stamp:n=>new Date(n-new Date(n).getTimezoneOffset()*60000).toISOString().replace('T',' ').slice(0,23),
-    duration:n=>[Math.floor(n/60000),Math.floor(n/1000)%60].map(v=>String(v).padStart(2,'0')).join(':'),
+    duration,
     elapsed(r){return (done(r)?.ms??this.at)-r.events[0].ms},
     result:r=>done(r)?.kind==='submitted'?'脚本检查通过':labels[done(r)?.kind??status(r)],
     verdict:r=>done(r)?.kind==='submitted'?labels[status(r)]:'尚无结论',
@@ -123,11 +191,11 @@ const app=Vue.createApp({
       try{
         const res=await fetch('/events',{signal:AbortSignal.timeout(3000)})
         if(!res.ok)throw Error()
-        const rows=await res.json()
+        const text=await res.text()
         this.offline=false
-        const count=rows.reduce((sum,r)=>sum+r.events.length,0)
-        if(count!==this.eventCount){
-          this.rows=parse(rows);this.eventCount=count
+        if(text!==this.previous){
+          const {runs,rankings}=JSON.parse(text)
+          this.rows=parse(runs);this.ranks=rankings;this.previous=text
           if(!this.tasks.includes(this.task)){this.task=this.tasks[0];this.reset()}
         }
       }catch{this.offline=true}
@@ -136,6 +204,7 @@ const app=Vue.createApp({
   },
   watch:{
     'names.length'(){this.$nextTick(this.fit)},
+    detail(){this.observe()},
     task(){this.observe()}
   },
   mounted(){

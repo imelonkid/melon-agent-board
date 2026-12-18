@@ -4,6 +4,8 @@
 
 **阶段 · 本地接入实验**　已支持显式接入 Antigravity 委派脚本和按轮验收。只读画布可切换时间轴和列表，支持任务切换、分轮验收与事件回放。[产品提案](docs/PRODUCT.md)中的接管和跨节点依赖需要额外上报。
 
+首页展示近期指标和按任务类型计算的模型建议。历史任务可进入执行概况与执行详情。概况按轮列出 token 与评分，详情包含画布和分层时间轴。主控结项时按[评分说明](docs/SCORING.md)提交评估，使用 `python3 board.py recommend` 查看建议。需要支持 usage 的委派脚本才能采集新轮次的用量。
+
 ## 本地试用
 
 Python 3.10+，仅使用标准库。在仓库根目录执行以下命令打开只读预览。访问终端打印的本机 URL，按 Ctrl+C 停止。
@@ -29,7 +31,7 @@ python3 board.py review "${RUN_ID:?请指定轮次}" accepted
 python3 board.py snapshot > data/snapshot.html
 ```
 
-快照包含库内所有任务的别名、运行 ID 和时间戳，仅供本地查看。页面内嵌 Vue 3.5.46 和 MIT 声明，无需 CDN。默认数据存放在 data/events.db。别名请避免敏感信息。只记录显式接入的运行，完整边界见[事件协议](docs/EVENTS.md)。离线测试运行 `bash scripts/ci-test.sh`，不需要 agy。
+快照包含库内所有任务的别名、运行 ID、时间戳、用量和评估文本，仅供本地查看。页面内嵌 Vue 3.5.46 和 MIT 声明，无需 CDN。默认数据存放在 data/events.db。别名请避免敏感信息。只记录显式接入的运行，完整边界见[事件协议](docs/EVENTS.md)。离线测试运行 `bash scripts/ci-test.sh`，不需要 agy。
 
 ## 一次并行检查
 

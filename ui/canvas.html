@@ -3,18 +3,101 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:,"><title>melon.board · 委派画布</title>
 <style>/* CSS */</style>
-<div id="app" v-cloak>
+<div id="app" :class="{collapsed}" v-cloak>
+<div class="rail">
+  <div class="logo line"><svg width="32" height="32" viewBox="0 0 32 32"><g transform="rotate(-24 16 16)"><path d="M1 11a15 15 0 0 0 30 0" fill="#284cd5"/><path d="M4 11a12 12 0 0 0 24 0" fill="#a3c6ff" stroke="white" stroke-width="1.5"/><path d="M11 14l-1 2m6-2v3m5-3 1 2" stroke="#284cd5" stroke-width="2" stroke-linecap="round"/></g></svg>
+  <strong>melon<em>.</em>board</strong></div>
+  <button :class="{on:screen==='home'}" @click="go('home')"><icon name="layout"></icon>首页</button>
+  <button :class="{on:screen!=='home'}" @click="go('history')"><icon name="bars"></icon>历史任务 <small class="push">{{tasks.length}}</small></button>
+  <div class="rail-title">最近任务</div>
+  <button v-for="a in summaries.slice(0,6)" :class="{on:screen==='task'&&a.task===task}" @click="openTask(a.task)"><i :style="{color:a.color}"></i><span>{{a.task}}</span></button>
+  <div class="rail-foot">本地工作区<small>Codex / Antigravity</small></div>
+</div>
+<div class="workspace">
 <header>
-  <svg width="32" height="32" viewBox="0 0 32 32"><g transform="rotate(-24 16 16)"><path d="M1 11a15 15 0 0 0 30 0" fill="#284cd5"/><path d="M4 11a12 12 0 0 0 24 0" fill="#a3c6ff" stroke="white" stroke-width="1.5"/><path d="M11 14l-1 2m6-2v3m5-3 1 2" stroke="#284cd5" stroke-width="2" stroke-linecap="round"/></g></svg>
-  <strong>melon<em>.</em>board</strong><span class="crumb">委派任务　 / </span>
-  <select v-if="tasks.length" v-model="task" @change="reset" aria-label="切换任务"><option v-for="name in tasks">{{name}}</option></select>
-  <label class="search push" v-if="tasks.length"><icon name="search"></icon><input placeholder="搜索分工" v-model="query" @keydown.enter="find" @keydown.esc="query=''">
+  <button @click="collapsed=!collapsed" title="折叠菜单"><icon name="panel"></icon></button>
+  <b v-if="screen==='home'">工作台　 /　 首页</b>
+  <button v-else @click="go('history')">历史任务</button>
+  <template v-if="screen==='task'"> / <b>{{task}}</b></template>
+  <div class="push"></div>
+  <label class="search push" v-if="detail"><icon name="search"></icon><input placeholder="搜索分工" v-model="query" @keydown.enter="find" @keydown.esc="query=''">
     <div v-if="query" class="matches"><button v-for="name in matches" @click="find(name)">{{name}}</button><small v-if="!matches.length">无匹配分工</small></div>
   </label>
+
   <span class="sync" :class="{down:offline}"><i></i>{{offline?'连接中断 · 保留快照':live?'本地实时':'离线快照'}}</span>
-  <button title="切换详情" @click="panel=!panel"><icon name="panel"></icon></button>
+  <button v-if="detail" title="切换详情" @click="panel=!panel"><icon name="panel"></icon></button>
 </header>
-<template v-if="tasks.length">
+<div class="scroll" v-if="screen!=='task'">
+<div class="wrap">
+<div class="line headline"><h1>{{screen==='home'?'代理策略与表现':'历史任务'}}</h1><small class="push">{{screen==='home'?'最近 20 次任务 · 已评分 '+graded.length+' / '+recent.length:'按首次启动时间倒序'}}</small></div>
+<template v-if="screen==='home'">
+<div class="metrics">
+<div class="metric" v-for="m in metrics"><div>{{m[0]}}</div><strong>{{m[1]}}</strong><small>{{m[2]}}</small></div>
+</div>
+<div class="pair">
+<article class="policy">
+<div class="line"><span class="symbol"><icon name="tree"></icon></span><b>当前代理策略</b><span class="tag push">建议模式</span></div>
+<h2>Codex 验收，Antigravity 执行</h2>
+<p>主控按任务拆分分工，逐轮验收。按任务类型比较代理和模型，满 3 个独立评分任务后参与推荐。模型选择仍由主控确认。</p>
+<div class="candidate" v-for="r in ranks" :key="r.category+r.model">
+<div class="line"><b>{{r.category}}</b><small class="push">{{r.eligible?(firstChoice(r)?'优先建议':'备选'):'积累样本'}} · {{r.samples}} 次</small></div>
+<div class="line"><brand></brand><span>{{r.agent}} · {{r.model}}</span><b class="push">{{r.score}}</b></div>
+</div>
+<small v-if="!ranks.length">暂无可归因的模型评分</small>
+</article>
+<article>
+<div class="line"><b>任务得分</b><small class="push">最近 6 次已评分</small></div>
+<div class="chart" v-if="graded.length">
+<div v-for="a in graded.slice(0,6).reverse()" class="column" @click="openTask(a.task)" :title="a.task">
+<div :style="{height:a.report.score+'%'}"><b>{{a.report.score}}</b></div><small>{{a.task}}</small>
+</div>
+</div>
+<p v-else>等待主控结项评分</p>
+<small>满分 100 · 缺失维度按已评分权重归一化</small>
+</article>
+</div>
+</template>
+<article class="history">
+<div class="line"><b>{{screen==='home'?'最近任务':'全部执行记录'}}</b>
+<button v-if="screen==='home'" class="push" @click="go('history')">全部历史 →</button>
+<template v-else><input class="push filter" placeholder="搜索任务或类型" v-model="filter"><select v-model="scope" aria-label="评分状态"><option>全部</option><option>已评分</option><option>待评分</option></select></template></div>
+<div class="hscroll">
+<div class="hist head"><span>任务 / 启动时间</span><span>类型</span><span>分工状态</span><span>跨度</span><span>委派 token</span><span>返工</span><span>任务分</span></div>
+<button class="hist" v-for="a in shown" @click="openTask(a.task)">
+<div><b>{{a.task}}</b><small>{{stamp(a.first).slice(0,19)}}</small></div><span>{{a.report?.category||'待分类'}}</span>
+<span class="tag" :style="{color:a.color}">{{a.state}}</span><time>{{duration(a.elapsed)}}</time>
+<div>{{num(a.tokens)}}<small v-if="a.covered<a.runs.length">{{a.covered}} / {{a.runs.length}} 轮上报</small></div>
+<span>{{a.report?.rework_runs.length??'—'}}</span><b class="blue">{{a.report?.score??'—'}}</b></button>
+<p v-if="!shown.length">暂无匹配任务</p>
+</div></article>
+</div></div>
+<template v-else-if="active">
+<div class="tabs line"><button :class="{selected:!detail}" @click="tab(false)">执行概况</button><button :class="{selected:detail}" @click="tab(true)">执行详情</button>
+<small class="push">{{active.runs.length}} 轮委派　·　{{num(active.tokens)}} 委派 token</small></div>
+<div class="scroll" v-if="!detail"><div class="wrap">
+<div class="headline line"><h1>{{task}}</h1><span class="tag" :style="{color:active.color}">{{active.state}}</span><button class="push box" @click="tab(true)">查看画布 →</button></div>
+<div class="metrics">
+<div class="metric"><div>任务评分</div><strong class="blue">{{report?.score??'—'}}</strong><small>{{report?'权重覆盖 '+report.coverage+'%':'等待主控评估'}}</small></div>
+<div class="metric"><div>任务跨度</div><strong>{{duration(active.elapsed)}}</strong><small>首个启动 → 最后记录</small></div>
+<div class="metric"><div>委派 token</div><strong>{{num(active.tokens)}}</strong><small>{{active.covered}} / {{runs.length}} 轮上报</small></div>
+<div class="metric"><div>节约率</div><strong>{{report?.saved!=null?report.saved+'%':'—'}}</strong><small>{{report?.baseline_tokens?'基线 '+num(report.baseline_tokens):'缺少可比基线'}}</small></div>
+</div>
+<div class="pair">
+<article><div class="line"><b>本次代理策略</b><span class="tag push">{{report?.category||'待分类'}}</span></div>
+<p>{{report?.strategy||'本次策略尚未登记'}}</p><h3>主控评价 · Codex</h3><p>{{report?.reason||'等待验收与结项'}}</p></article>
+<article><div class="line"><b>评分明细</b><small class="push">返工 {{report?.rework_runs.length??'—'}} 次</small></div>
+<div class="dimension" v-for="v in dimensions"><span>{{v[1]}} <small>{{v[2]}}%</small></span><div><div :style="{width:(report?.parts[v[0]]??0)+'%'}"></div></div><b>{{report?.parts[v[0]]??'—'}}</b></div>
+<small>缺失项不参与加权 · 评分规则 v1</small></article>
+</div>
+<article class="usage"><div class="line"><b>Agent 用量与模型评分</b><small class="push">单位 · token</small></div>
+<div class="hscroll">
+<div class="use head"><span>Agent / 分工</span><span>模型</span><span>输入</span><span>输出</span><span>思考</span><span>缓存读取</span><span>总量</span><span>本轮分</span></div>
+<div class="use"><b>Codex · 主控</b><span>未上报</span><span v-for="k in 4">—</span><b>{{num(report?.lead_tokens)}}</b><span>—</span></div>
+<button class="use" v-for="r in runs" @click="inspectRun(r)"><div><b>{{r.work}} · R{{ordinal(r)}}</b><small>Antigravity</small></div>
+<span>{{model(r)}}</span><span v-for="k in tokens">{{num(usage(r)?.[k[0]])}}</span><b class="blue">{{report?.scores[r.run]??'—'}}</b></button>
+</div><small>— 表示未上报。思考与缓存可能已计入输入或输出，总量取 CLI 最终值。模型分为主控对本轮的评价。</small></article>
+</div></div>
+<template v-else>
 <section>
   <div><h1>{{task}}</h1><small>{{stamp(first).slice(0,10)}}　·　Codex → Antigravity　·　{{runs.length}} 轮委派</small></div>
   <div class="stats push"><div v-for="s in stats" :style="{color:s.color}"><i></i>{{s.label}} <b>{{s.count}}</b></div></div>
@@ -39,20 +122,35 @@
           <h2>{{k?n.name:'委派与验收'}}</h2>
           <div v-if="k" class="model" :title="model(n.rounds.at(-1))">模型 · {{model(n.rounds.at(-1))}}</div>
           <div class="muted">{{n.note}}</div>
-          <div class="line bottom"><span>{{k?'R'+n.round+'　·　'+n.count+' 条事件':names.length+' 项分工'}}</span><time class="push">{{k?duration(n.elapsed):total+' 条事件'}}</time></div>
+          <div class="line bottom"><span>{{k?'R'+n.round+' · '+num(usage(n.rounds.at(-1))?.total_tokens)+' token':'主控 · '+num(cursor===null?report?.lead_tokens:null)+' token'}}</span><time class="push">{{k?duration(n.elapsed):total+' 条事件'}}</time></div>
         </button>
       </div>
     </div>
     <template v-if="!view">
       <nav class="zoom"><button @click="scale(z/1.2)" title="缩小">−</button><button @click="scale(1)">{{Math.round(z*100)}}%</button><button @click="scale(z*1.2)" title="放大">＋</button><button title="适应画布" @click="fit"><icon name="fit"></icon></button></nav>
-      <svg class="mini" :viewBox="bounds.join(' ')" @click="locate"><rect v-for="n in nodes" :x="n.x" :y="n.y" width="268" height="158" rx="18" :fill="n.color" opacity=".68"/><rect :x="-x/z" :y="-y/z" :width="w/z" :height="h/z" stroke="#284cd5" stroke-width="6" fill="#284cd50a"/></svg>
+      <svg class="mini" :view-box.camel="bounds.join(' ')" @click="locate"><rect v-for="n in nodes" :x="n.x" :y="n.y" width="268" height="158" rx="18" :fill="n.color" opacity=".68"/><rect :x="-x/z" :y="-y/z" :width="w/z" :height="h/z" stroke="#284cd5" stroke-width="6" fill="#284cd50a"/></svg>
     </template>
+<div v-else-if="view===1" class="table trace">
+  <div class="line caption"><b>执行时间轴</b><small class="push">蓝 · 执行　橙 · 待验收　绿 · 通过　红 · 异常</small></div>
+  <div class="line zoomer">缩放 <input type="range" min="1" max="4" step="0.25" v-model.number="traceZoom"><small>{{traceZoom}}×</small><small class="push">点击时间轨道定位回放</small></div>
+  <div class="tracks" :style="{width:traceZoom*100+'%'}">
+    <div class="lane axis"><b>工作项 / 轮次</b><div class="line"><small v-for="i in 5">{{duration((last-first)*(i-1)/4)}}</small></div></div>
+    <div class="lane" v-for="l in lanes" :class="{focus:l.index===chosen&&(!l.run||l.run===current?.run)}">
+      <button class="laneLabel" :style="{paddingLeft:10+l.depth*15+'px'}" @click="pick(l.index);round=l.run||null"><span v-if="l.depth">└</span><div><b>{{l.title}}</b><small>{{l.sub}}</small></div></button>
+      <div class="railTrack" @click="traceSeek($event)">
+       <span v-for="bar in l.bars" :style="bar" :class="{thin:l.depth===1}"></span>
+       <i v-for="e in l.events" :style="{left:pct(e.ms),background:color(e.kind)}" :title="eventName(e)+' · '+stamp(e.ms).slice(11)"></i>
+       <div class="needle" :style="{left:pct(at)}"></div>
+      </div>
+    </div>
+  </div>
+</div>
     <div v-else class="table">
-      <div class="line caption"><b>{{view===1?'执行与验收时间轴':'分工列表'}}</b><small class="push">{{view===1?'蓝色 · 执行　橙色 · 待复核':'按启动时间排序'}}</small></div>
+      <div class="line caption"><b>分工列表</b><small class="push">按启动时间排序</small></div>
       <button class="row" v-for="(n,k) in nodes.slice(1)" :class="{on:chosen===k+1}" @click="pick(k+1)">
         <b>{{n.name}}</b><span :style="{color:n.color}">{{n.label}}</span>
-        <div v-if="view===1" class="track"><span v-for="bar in n.bars" :style="bar"></span></div>
-        <small v-else class="model">模型 · {{model(n.rounds.at(-1))}}</small><time>{{duration(n.elapsed)}}</time>
+
+        <small class="model">{{model(n.rounds.at(-1))}} · {{num(usage(n.rounds.at(-1))?.total_tokens)}} token</small><time>{{duration(n.elapsed)}}</time>
       </button>
     </div>
   </div>
@@ -67,10 +165,11 @@
         <small v-if="current.events.some(e=>e.selected_model)" class="source">来源为 AGY CLI 选择，服务端实际路由未确认。</small>
         <p>执行结果<b>{{result(current)}}</b></p><p>主控验收<b>{{verdict(current)}}</b></p>
         <p>执行耗时<b>{{duration(elapsed(current))}}</b></p>
+        <p v-for="k in tokens">{{k[1]}} token<b>{{num(usage(current)?.[k[0]])}}</b></p>
         <p>运行 ID <code :title="current.run">{{current.run.slice(0,12)}}…</code></p>
       </div>
     </template>
-    <p class="muted" v-else>{{chosen?'此时尚无执行记录。':'汇总当前任务已接入的分工。尚无主控收尾事件。'}}</p>
+    <p class="muted" v-else>{{chosen?'此时尚无执行记录。':'主控用量仅在结项时有独立记录才展示。'}}</p>
     <div class="line caption"><b>事件记录 · {{log.length}}</b><small class="push">本地时间</small></div>
     <button v-for="e in log" class="event" @click="seek(e.ms)" title="定位到该时间">
       <time>{{stamp(e.ms).slice(11)}}</time><i :style="{color:color(e.kind)}"></i><span>{{chosen?'':e.work+' · '}}{{eventName(e)}}</span>
@@ -86,7 +185,7 @@
   <button class="box" @click="latest">回到最新</button>
 </footer>
 </template>
-<h2 v-else class="empty">等待首次委派</h2>
+</template></div>
 </div>
 <script type="application/json" id="payload">__DATA__</script>
 <script>/* VUE */</script>

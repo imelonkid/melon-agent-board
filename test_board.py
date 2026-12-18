@@ -91,7 +91,42 @@ class ObserverTest(unittest.TestCase):
         runs = board.history(self.db)
         snapshot = board.page(runs)
         self.assertNotIn(marker, snapshot)
-        self.assertEqual(payload(snapshot), {"live": False, "runs": runs})
-        self.assertEqual(payload(board.page(runs, live=True)), {"live": True, "runs": runs})
+        self.assertEqual(payload(snapshot), {"live": False, "runs": runs, "rankings": []})
+        self.assertEqual(payload(board.page(runs, live=True)), {"live": True, "runs": runs, "rankings": []})
         self.assertNotIn("<script src=", snapshot)
         self.assertIn("vue v3.5.46", snapshot)
+
+    def test_usage_and_grading(self):
+        self.feed([dict(event="init"), dict(event="result", status="SUCCESS", outcome="待复核",
+                   exit_code=0, usage=dict(total_tokens=80, cache_read_tokens=60, extra="PRIVATE_MARKER"))])
+        run, = board.history(self.db)
+        key = run["run"]
+        self.assertEqual(run["events"][-1]["usage"], dict(total_tokens=80, cache_read_tokens=60))
+        report = dict(category="docs", strategy="read", reason="verified", scores={key:90},
+                      quality=100, speed=80, rework_runs=[])
+        with self.assertRaises(ValueError):
+            board.evaluate(self.db, "sample", report)
+        board.review(self.db, key, "accepted")
+        partial = board.evaluate(self.db, "sample", report)
+        self.assertEqual(partial["coverage"], 85)
+        self.assertIsNone(partial["saved"])
+        full = board.evaluate(self.db, "sample", dict(report, lead_tokens=10, baseline_tokens=100))
+        self.assertEqual(full["saved"], 10)
+        self.assertEqual(full["coverage"], 100)
+        board.append(self.db, ("sample", "work", "next"), "start")
+        self.assertNotIn("assessment", board.history(self.db)[0])
+
+    def test_rankings_count_distinct_tasks(self):
+        for task in ("a", "b", "c"):
+            scores = {}
+            for n in (1, 2):
+                run = task + str(n)
+                scores[run] = n * 40
+                board.append(self.db, (task, "w", run), "submitted", selected_model="Test")
+                board.review(self.db, run, "accepted")
+            board.evaluate(self.db, task, dict(category="docs", strategy="read", reason="OK",
+                           scores=scores, quality=100, speed=90, rework_runs=[task+"2"]))
+            item, = board.rankings(board.history(self.db))
+            self.assertEqual(item["eligible"], task=="c")
+            self.assertEqual(item["score"], 60)
+        self.assertEqual(item["samples"], 3)

@@ -9,6 +9,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from scoring import assess, rankings
+
 DEFAULT = Path(__file__).resolve().parent / "data" / "events.db"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -17,6 +19,8 @@ CREATE TABLE IF NOT EXISTS events (
   at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS model_choices (seq INTEGER PRIMARY KEY, label TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS usage_counts (seq INTEGER PRIMARY KEY, counts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS assessments (task TEXT PRIMARY KEY, through_seq INTEGER, report TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS run_events ON events(run,seq);
 """
 UI = Path(__file__).resolve().parent / "ui"
@@ -29,10 +33,12 @@ def connect(path):
     return db
 
 
-def append(db, key, kind, tool="", selected_model=None):
+def append(db, key, kind, tool="", selected_model=None, usage=None):
     with db:
         event = db.execute("INSERT INTO events(task,work,run,kind,tool) VALUES(?,?,?,?,?)",
                    (*key, kind, tool))
+        if usage:
+            db.execute("INSERT INTO usage_counts VALUES(?,?)", (event.lastrowid, json.dumps(usage)))
         if selected_model:
             db.execute("INSERT INTO model_choices VALUES(?,?)", (event.lastrowid, selected_model))
 
@@ -44,6 +50,7 @@ def capture(path, task, work, command):
     outcome = None
     initialized = False
     selected_model = None
+    usage = None
     try:
         db = connect(path)
         append(db, key, "start")
@@ -56,7 +63,7 @@ def capture(path, task, work, command):
         nonlocal db
         if db is not None:
             try:
-                append(db, key, kind, tool, selected_model if kind in ("submitted", "failed") else None)
+                append(db, key, kind, tool, selected_model, usage)
             except sqlite3.Error as exc:
                 print("采集中断", type(exc).__name__, file=sys.stderr)
                 db.close()
@@ -82,6 +89,11 @@ def capture(path, task, work, command):
                     tool = data.get("tool")
                     record("step", tool if tool in ("read_file", "list_dir", "grep_search") else "")
                 elif event == "result":
+                    raw = data.get("usage")
+                    if isinstance(raw, dict):
+                        usage = {k: raw[k] for k in ("input_tokens", "output_tokens", "thinking_tokens",
+                                                      "cache_read_tokens", "total_tokens")
+                                 if type(raw.get(k)) is int and 0 <= raw[k] <= 2**53 - 1}
                     label = data.get("selected_model")
                     if isinstance(label, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,79}", label):
                         selected_model = label
@@ -111,19 +123,38 @@ def review(db, run, decision):
 
 def history(db):
     runs = {}
-    for task, work, run, kind, tool, at, model in db.execute(
-            "SELECT task,work,run,kind,tool,at,label FROM events LEFT JOIN model_choices USING(seq) ORDER BY seq"):
+    for task, work, run, kind, tool, at, model, counts in db.execute(
+            "SELECT task,work,run,kind,tool,at,label,counts FROM events LEFT JOIN model_choices USING(seq) "
+            "LEFT JOIN usage_counts USING(seq) ORDER BY seq"):
         runs.setdefault(run, dict(task=task, work=work, run=run, events=[]))
         event = dict(kind=kind, tool=tool, at=at)
+        if counts:
+            event["usage"] = json.loads(counts)
         if model:
             event["selected_model"] = model
         runs[run]["events"].append(event)
+    reports = dict(db.execute(
+        "SELECT a.task, a.report FROM assessments a JOIN events e ON e.task=a.task "
+        "GROUP BY a.task HAVING MAX(e.seq)=a.through_seq"))
+    for r in runs.values():
+        if r["task"] in reports:
+            r["assessment"] = json.loads(reports.pop(r["task"]))
     return list(runs.values())
+
+
+def evaluate(db, task, report):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        runs = [r for r in history(db) if r["task"] == task]
+        result = assess(runs, report)
+        db.execute("INSERT OR REPLACE INTO assessments "
+                   "SELECT ?,MAX(seq),? FROM events WHERE task=?", (task, json.dumps(result), task))
+    return result
 
 
 def page(runs, live=False):
     """Embed escaped data last, outside the Vue template."""
-    payload = json.dumps({"live": live, "runs": runs}, ensure_ascii=False).replace("<", "\\u003c")
+    payload = json.dumps({"live": live, "runs": runs, "rankings": rankings(runs)}, ensure_ascii=False).replace("<", "\\u003c")
     template = (UI / "canvas.html").read_text(encoding="utf-8")
     vendor = UI / "vendor"
     vue = (vendor / "vue-3.5.46.js").read_text(encoding="utf-8")
@@ -146,7 +177,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             db.close()
         if self.path == "/events":
-            body, mime = json.dumps(runs).encode(), "application/json"
+            body, mime = json.dumps({"runs": runs, "rankings": rankings(runs)}).encode(), "application/json"
         else:
             body, mime = page(runs, live=True).encode(), "text/html"
         self.send_response(200)
@@ -178,6 +209,9 @@ def main():
     check = sub.add_parser("review")
     check.add_argument("run")
     check.add_argument("decision", choices=["accepted", "rejected"])
+    grade = sub.add_parser("assess")
+    grade.add_argument("task", type=alias)
+    sub.add_parser("recommend")
     sub.add_parser("snapshot")
     sub.add_parser("serve")
     args = parser.parse_args()
@@ -190,6 +224,14 @@ def main():
                 review(db, args.run, args.decision)
             except ValueError as exc:
                 parser.error(str(exc))
+        elif args.action == "assess":
+            try:
+                result = evaluate(db, args.task, json.load(sys.stdin))
+            except ValueError as exc:
+                parser.error(str(exc))
+            print(result["score"])
+        elif args.action == "recommend":
+            print(json.dumps(rankings(history(db)), ensure_ascii=False, indent=2))
         elif args.action == "snapshot":
             print(page(history(db)))
     finally:
