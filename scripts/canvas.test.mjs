@@ -3,14 +3,14 @@ import {readFileSync} from 'node:fs'
 import {test} from 'node:test'
 import {runInNewContext} from 'node:vm'
 
-function board(runs,component=()=>{}) {
+function board(runs,component=()=>{},storage={}) {
   let options
   runInNewContext(readFileSync(new URL('../ui/canvas.js', import.meta.url),'utf8'), {
     document:{getElementById:()=>({textContent:JSON.stringify({runs})})},
     Vue:{createApp(config){options=config;return {component,mount(){}}}},
-    innerWidth:1200, clearInterval,
+    innerWidth:1200, clearInterval, ...storage,
   })
-  const view=Object.assign(options.data(),options.methods)
+  const view=Object.assign(options.data(),options.methods,{watch:options.watch})
   for(const [key,get] of Object.entries(options.computed))Object.defineProperty(view,key,{get})
   return view
 }
@@ -232,4 +232,53 @@ test('small graphs use the four-node scale and remain centred',()=>{
   pair.wheel({clientX:123,clientY:100,deltaY:-50})
   assert.ok(Math.abs(pair.zoom-Math.exp(.1))<1e-9)
   assert.ok(Math.abs((123-pair.x)/pair.z-anchor)<1e-9)
+})
+
+test('refresh restores the chosen theme and page, keeping tabs independent',()=>{
+  const store=()=>{
+    const values=new Map()
+    return {getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v)}
+  }
+  const storage={localStorage:store(),sessionStorage:store()}
+  const rows=[row('one','设计',1),row('two','开发',2)]
+  const reload=(runs=rows)=>board(runs,undefined,storage)
+  const v=reload()
+  assert.equal(v.theme,'Light')
+  v.watch.theme('System')
+  for(const screen of ['history','analysis','policy','home']){
+    v.go(screen)
+    v.policyTab=2
+    v.watch.pageState(v.pageState)
+    assert.equal(reload().screen,screen)
+    if(screen==='policy')assert.equal(reload().policyTab,2)
+  }
+  v.openTask('test')
+  v.tab(true)
+  v.view=1
+  v.pick(2)
+  v.watch.pageState(v.pageState)
+  const next=reload([rows[1],rows[0],{...row('three','新任务',3),task:'another'}])
+  assert.equal(next.theme,'System')
+  assert.equal(next.task,'test')
+  assert.equal(next.current.run,'two')
+  assert.equal(next.detail,true)
+  assert.equal(next.view,1)
+  assert.equal(next.panel,true)
+  assert.equal(reload([]).screen,'history')
+  const other=board(rows,undefined,{...storage,sessionStorage:store()})
+  assert.equal(other.screen,'home')
+  assert.equal(other.theme,'System')
+  v.pick(0)
+  v.watch.pageState(v.pageState)
+  assert.equal(reload().chosen,0)
+})
+
+test('invalid or unavailable browser storage does not break navigation',()=>{
+  const broken={getItem:()=>'{',setItem(){throw Error('disabled')}}
+  const v=board([],undefined,{sessionStorage:broken,localStorage:broken})
+  assert.equal(v.theme,'Light')
+  assert.equal(v.screen,'home')
+  v.go('policy')
+  v.watch.pageState(v.pageState)
+  assert.equal(v.screen,'policy')
 })
