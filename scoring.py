@@ -43,9 +43,9 @@ def assess(runs, report):
     totals = [e.get("usage", {}).get("total_tokens") for r in runs for e in r["events"]
               if e["kind"] in ("submitted", "failed")]
     saved = None
-    if base is not None:
-        if not base or lead is None or len(totals) != len(runs) or None in totals:
-            raise ValueError("节约率需要非零基线和完整用量")
+    if base is not None and (not base or lead is None):
+        raise ValueError("节约率需要非零基线和主控用量")
+    if base is not None and len(totals) == len(runs) and None not in totals:
         saved = round(100 * (base - lead - sum(totals)) / base, 1)
         parts["economy"] = min(100, max(0, 50 + saved))
     weight = sum(WEIGHTS[k] for k in parts)

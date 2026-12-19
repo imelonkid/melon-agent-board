@@ -1,4 +1,4 @@
-# melon-agent-board
+# Melon Board
 
 本地优先的多 Agent 委派看板。打开一个任务，看到谁在做什么、哪一步需要你介入，以及谁已经验收了结果。
 
@@ -19,10 +19,12 @@ python3 board.py serve
 另开终端。真实运行需要已配置的 agy 和 [antigravity-delegate](https://github.com/imelonkid/melon-skills/tree/main/skills/antigravity-delegate)。将 DELEGATE 指向可信安装的 scripts/delegate.py。此命令会向 AGY 发出真实只读任务，请仅在授权范围内运行。
 
 ```sh
-python3 board.py run demo-01 docs "${DELEGATE:?请先指定委派脚本}" --cwd . --require-read README.md <<'TASK'
+python3 board.py run --save-prompt demo-01 docs "${DELEGATE:?请先指定委派脚本}" --cwd . --require-read README.md <<'TASK'
 只用 read_file 阅读 README.md，概括项目阶段。禁止命令、修改和转派。
 TASK
 ```
+
+加上 `--save-prompt` 后，可在本机节点详情展开「委派提示词」，查看这一轮交给脚本的任务原文。正文以明文保存在本机数据库，不进快照。仅用于可留存的内容，敏感任务请移除该参数。
 
 核对输出后，将 RUN_ID 设为 stderr 中给出的 run_id，按实际结论使用 accepted 或 rejected。
 
@@ -48,6 +50,6 @@ python3 board.py snapshot > data/snapshot.html
 
 ## 参与设计
 
-欢迎在 [Issues](https://github.com/imelonkid/melon-agent-board/issues) 描述你使用的宿主、委派方式，以及在哪一步看不清进度。请用虚构示例，避免上传真实对话、文件路径或日志。
+欢迎在 [Issues](https://github.com/imelonkid/melon-board/issues) 描述你使用的宿主、委派方式，以及在哪一步看不清进度。请用虚构示例，避免上传真实对话、文件路径或日志。
 
 [MIT License](LICENSE)

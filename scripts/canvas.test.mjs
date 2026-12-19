@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {test} from 'node:test'
+import {runInNewContext} from 'node:vm'
+
+function board(runs,component=()=>{}) {
+  let options
+  runInNewContext(readFileSync(new URL('../ui/canvas.js', import.meta.url),'utf8'), {
+    document:{getElementById:()=>({textContent:JSON.stringify({runs})})},
+    Vue:{createApp(config){options=config;return {component,mount(){}}}},
+    innerWidth:1200, clearInterval,
+  })
+  const view=Object.assign(options.data(),options.methods)
+  for(const [key,get] of Object.entries(options.computed))Object.defineProperty(view,key,{get})
+  return view
+}
+
+const row=(run,work,start,...events)=>({task:'test',run,work,
+  events:['start',...events].map((kind,i)=>({kind,at:new Date(start+i).toISOString()}))})
+
+test('each dispatch has its own edge, outcome and replay selection',()=>{
+  const view=board([row('a','design',1,'failed'),row('b','design',4,'submitted','rejected'),
+    row('c','design',7,'submitted','accepted')])
+  assert.equal(view.edges.length,3)
+  assert.equal(new Set(view.edges.map(e=>e.path)).size,3)
+  assert.equal(view.nodes.slice(1).map(n=>n.state).join(),'failed,rejected,accepted')
+  assert.equal(view.active.state,'已验收')
+  assert.equal(view.lanes.length,4)
+  view.inspectRun(view.runs[1])
+  assert.equal(view.current.run,'b')
+  view.pickRun(view.siblings[2])
+  assert.equal(view.current.run,'c')
+  view.seek(5)
+  assert.equal(view.current,undefined)
+  assert.equal(view.edges[2].dash,'6 5')
+  assert.equal(view.nodes[2].state,'submitted')
+  assert.equal(view.log.length,0)
+  view.latest()
+  assert.equal(view.current.run,'c')
+})
+
+test('interleaved work keeps separate round numbers and search targets',()=>{
+  const view=board([row('a','design',1,'failed'),row('b','test',2,'init'),row('c','design',4,'init')])
+  assert.equal(view.names.join(),'R1 · design,R1 · test,R2 · design')
+  view.query='R2'
+  view.find()
+  assert.equal(view.current.run,'c')
+  assert.equal(view.siblings.length,2)
+})
+
+test('parallel runs pulse independently through execution, review and replay',()=>{
+  const view=board([row('a','美术',1,'init','step','submitted','accepted'),
+    row('b','玩法',2,'init','step','submitted','rejected'),row('c','音效',4,'init','failed'),
+    row('d','关卡',5,'unknown')])
+  for(const [time,expected] of [[1,',,,'],[3,'out,out,,'],[4,'in,out,,'],[5,',in,out,'],[6,',,,']]){
+    view.seek(time)
+    assert.equal(view.edges.map(e=>e.flow).join(),expected)
+  }
+  view.seek(4)
+  view.offsets={1:{x:-320,y:20}}
+  assert.equal(view.edges[0].flow,'in')
+  assert.equal(view.edges[0].end.x,-52)
+  view.latest()
+  assert.ok(view.edges.every(e=>e.flow===''))
+})
+
+test('titles preserve aliases, retries and unambiguous search when labels coincide',()=>{
+  const rows=[row('a','art',1,'failed'),row('b','scene',2,'init'),row('c','art',3,'init')]
+  const view=board(rows.map(r=>({...r,taskTitle:'逆时钟塔优化',workTitle:'场景美术'})))
+  assert.equal(view.nodes[0].name,'逆时钟塔优化')
+  assert.equal(view.names.join(),'R1 · 场景美术,R1 · 场景美术,R2 · 场景美术')
+  assert.ok(view.matchesTask(view.active,'逆时钟塔'))
+  assert.ok(view.matchesTask(view.active,'场景美术'))
+  view.query='scene'
+  view.find()
+  assert.equal(view.current.run,'b')
+  view.query='R2'
+  view.find()
+  assert.equal(view.current.run,'c')
+  assert.equal(view.siblings.length,2)
+})
+
+test('token formatting uses decimal lowercase k/m with carry, trim and exact hover values',()=>{
+  const view=board([])
+  for(const [input,expected] of [
+    [null,'—'],[undefined,'—'],[NaN,'—'],[0,'0'],[999,'999'],[999.994,'999.99'],[999.995,'1k'],
+    [1000,'1k'],[1004,'1k'],[1005,'1.01k'],[1200,'1.2k'],[1250,'1.25k'],[9999,'10k'],
+    [999994,'999.99k'],[999995,'1m'],[999999,'1m'],[1000000,'1m'],[1004999,'1m'],
+    [1005000,'1.01m'],[1500000,'1.5m'],[12345678,'12.35m']
+  ])assert.equal(view.num(input),expected)
+  assert.equal(view.exactNum(1234567),'1,234,567')
+  assert.equal(view.exactTitle(1234567),'1,234,567 token')
+  assert.equal(view.exactNum(null),'—')
+  assert.equal(view.exactTitle(null),undefined)
+})
+
+test('GPT lead usage, GPT/overall savings and coverage never treat incomplete data as zero',()=>{
+  const runWith=(task,run,work,start,totalTokens,assessment)=>({
+    task,run,work,assessment,
+    events:[
+      {kind:'start',at:new Date(start).toISOString()},
+      {kind:'submitted',at:new Date(start+1).toISOString(),...(totalTokens!=null?{usage:{total_tokens:totalTokens}}:{})},
+      {kind:'accepted',at:new Date(start+2).toISOString()}
+    ]
+  })
+  const view=board([
+    runWith('t1','r1','a',1,30000,{baseline_tokens:100000,lead_tokens:20000,saved:50}),
+    runWith('t2','r2','a',4,10000,{baseline_tokens:100000,lead_tokens:40000}),
+    runWith('t2','r3','b',7,null),
+    runWith('t3','r4','a',10,2000,{baseline_tokens:0,lead_tokens:5000}),
+    runWith('t4','r5','a',13,10000,{baseline_tokens:50000,lead_tokens:null})
+  ])
+  const byTask=new Map(view.summaries.map(a=>[a.task,a]))
+  assert.equal(byTask.get('t1').totalTokens,50000)
+  assert.equal(byTask.get('t1').gptSaved,80)
+  assert.equal(byTask.get('t1').totalSaved,50)
+  assert.equal(byTask.get('t2').totalTokens,null)
+  assert.equal(byTask.get('t2').gptSaved,60)
+  assert.equal(byTask.get('t2').totalSaved,null)
+  assert.equal(byTask.get('t3').totalTokens,7000)
+  assert.equal(byTask.get('t3').gptSaved,null)
+  assert.equal(byTask.get('t3').totalSaved,null)
+  assert.equal(byTask.get('t4').totalTokens,null)
+  assert.equal(byTask.get('t4').gptSaved,null)
+  assert.equal(byTask.get('t4').totalSaved,null)
+  assert.equal(view.rows[0].assessment.lead_tokens,20000)
+  assert.equal(view.rows[0].events[1].usage.total_tokens,30000)
+
+  view.screen='analysis'
+  view.windowSize=0
+  const u=view.usageSummary
+  assert.equal(u.leadTokens,65000)
+  assert.equal(u.leadKnown,3)
+  assert.equal(u.agyTokens,52000)
+  assert.equal(u.agyKnown,4)
+  assert.equal(u.totalTokens,57000)
+  assert.equal(u.totalKnown,2)
+  assert.equal(u.gptComparable,2)
+  assert.equal(u.gptSaved,70)
+  assert.equal(u.totalComparable,1)
+  assert.equal(u.totalSaved,50)
+  assert.equal(view.rateText(u.gptSaved),'70%')
+  assert.equal(view.rateText(u.totalSaved),'50%')
+
+  const empty=board([])
+  assert.equal(empty.usageSummary.leadTokens,null)
+  assert.equal(empty.usageSummary.agyTokens,null)
+  assert.equal(empty.usageSummary.totalTokens,null)
+  assert.equal(empty.usageSummary.gptSaved,null)
+  assert.equal(empty.usageSummary.totalSaved,null)
+  assert.equal(empty.pctInt(0,0),'—')
+  assert.equal(empty.rateText(null),'—')
+})
+
+test('prompt reads are on demand, scoped to one run and retryable',async()=>{
+  let component
+  const calls=[]
+  runInNewContext(readFileSync(new URL('../ui/canvas.js', import.meta.url),'utf8'), {
+    document:{getElementById:()=>({textContent:'{"runs":[]}'})},
+    Vue:{createApp(){return {component(name,c){if(name==='run-prompt')component=c},mount(){}}}},
+    AbortSignal,
+    fetch:async (url,options)=>{
+      calls.push(url)
+      assert.equal(options.headers['X-Board-Prompt'],'1')
+      return {ok:calls.length>1,json:async()=>url.endsWith('a')?'第一轮':null}
+    }
+  })
+  const make=run=>Object.assign(component.data(),component.methods,{run})
+  const a=make('a'),b=make('b')
+  const open={target:{open:true}}
+  await a.toggle({target:{open:false}})
+  assert.equal(calls.length,0)
+  await a.toggle(open)
+  assert.equal(a.error,true)
+  await a.toggle(open)
+  await a.toggle(open)
+  assert.equal(a.body,'第一轮')
+  assert.equal(b.body,undefined)
+  await b.toggle(open)
+  assert.equal(b.body,null)
+  assert.deepEqual(calls,['/prompt/a','/prompt/a','/prompt/b'])
+})
+
+test('lead panel only totals agent usage visible at replay time',()=>{
+  const r=row('a','开发',1,'init','submitted','accepted')
+  r.events[2].usage={total_tokens:1200}
+  const view=board([r])
+  view.seek(2)
+  assert.equal(view.visibleUsage.tokens,null)
+  view.seek(3)
+  assert.equal(view.visibleUsage.tokens,1200)
+  assert.equal(view.visibleUsage.covered,1)
+})
+
+test('readable prompts separate the delegation header without altering free-form text',()=>{
+  let prompt
+  board([], (name,c)=>{if(name==='run-prompt')prompt=c})
+  const body='仅用 read_file 阅读。只读写 a.js、b.css。保留已有改动，禁止提交。由主控执行测试。调整数字。验证 1.25k。'
+  const parts=prompt.computed.sections.call({body})
+  assert.equal(parts[0].lines.join('|'),'调整数字。|验证 1.25k。')
+  assert.equal(parts[1].files.join('|'),'a.js|b.css')
+  assert.equal(parts[2].lines.join(''),'仅用 read_file 阅读。保留已有改动，禁止提交。由主控执行测试。')
+  const plain='保留换行。\n  <code>hello</code>'
+  assert.equal(prompt.computed.sections.call({body:plain})[0].lines[0],plain)
+})
+
+test('small graphs use the four-node scale and remain centred',()=>{
+  const fit=(count,w=904,h=560)=>{
+    const view=board(Array.from({length:count-1},(_,i)=>row(String(i),'开发',i+1,'init')))
+    Object.assign(view,{w,h})
+    view.fit()
+    const [x,y,width,height]=view.bounds
+    assert.ok(Math.abs(view.x+(x+width/2)*view.z-w/2)<1e-6)
+    assert.ok(Math.abs(view.y+(y+height/2)*view.z-h/2)<1e-6)
+    return view
+  }
+  const pair=fit(2)
+  assert.equal(Math.round(pair.z*100),68)
+  assert.equal(pair.z,fit(3).z)
+  assert.equal(pair.z,fit(4).z)
+  assert.ok(fit(5).z<pair.z)
+  assert.equal(fit(2,480).z,fit(4,480).z)
+  assert.equal(Math.round(pair.zoom*100),100)
+  assert.equal(fit(2,1200,960).z,0.68)
+  assert.equal(fit(4,1200,960).zoom,1)
+  pair.scale(1.2)
+  assert.equal(pair.zoom,1.2)
+  pair.scale(1)
+  assert.equal(pair.z,0.68)
+  pair.$refs={area:{getBoundingClientRect:()=>({left:0,top:0})}}
+  const anchor=(123-pair.x)/pair.z
+  pair.wheel({clientX:123,clientY:100,deltaY:-50})
+  assert.ok(Math.abs(pair.zoom-Math.exp(.1))<1e-9)
+  assert.ok(Math.abs((123-pair.x)/pair.z-anchor)<1e-9)
+})
