@@ -1,0 +1,68 @@
+# 本地委派事件协议 v0.1（实验）
+
+## 责任与接入
+
+宿主选择任务和分工别名，调用 board.py run 包裹受信任的 delegate.py。委派脚本负责权限模式、会话匹配、必读文件、工具完成检查及退出。观察器默认仅消费其逐行 JSON，不解析宿主私有记录。主控收到原始 stdout，在原环境核实材料后按 run ID 显式调用 review。该动作是本机操作者声明，没有独立身份认证。
+
+## 本地记录
+
+| SQLite 列 | 语义 |
+| --- | --- |
+| seq | 库内递增事件序号。执行轮次按首次记录排序，迟到的旧轮次验收只更新旧记录 |
+| task | 全库内唯一任务别名，由调用方指定。不要在不同项目复用 |
+| work | 任务内稳定的分工别名。补查用同名，新分工另取别名 |
+| run | 每次调用生成独立 UUID，与 CLI 会话无关 |
+| at | 本机写入 UTC 时间，毫秒精度 |
+| kind | 下表中的状态事件 |
+| tool | 仅保留 read_file、list_dir、grep_search，其他为空 |
+
+| 事件 | 触发条件 |
+| --- | --- |
+| start | 准备启动子进程 |
+| init / step | 收到 init / step_update。步骤记录不代表工具成功 |
+| submitted | 已初始化，脚本 result 同时为 SUCCESS、exit_code 0、待复核，且进程正常退出 |
+| failed | 进程非零、明确 error 或 result 未通过 |
+| unknown | 启动异常或正常退出但缺失结果 |
+| accepted / rejected | 对 submitted 显式验收，只可写一次。再次执行创建新 run |
+
+可选字段 `selected_model` 仅记录 CLI 向后端提交的模型标签。它随该轮 submitted / failed 事件写入 model_choices 表，以 seq 关联。回放仅在该事件后展示。旧版、缺失或冲突时显示未记录，不使用默认配置补全。服务端实际路由未核实。
+
+每条事件单独提交。按 task → work → run 展示，最后启动的轮次决定分工当前状态。并发子任务需使用不同 work。实时画布每秒从同源 GET /events 读取全量 JSON 记录，比较响应内容以识别新增事件和结项评价。离线快照内嵌同一份数据，不发请求。主控节点表示已知调用路径，每个 run 独立显示一个子节点和一条连线，R1、R2 表示同一 work 内的运行顺序。没有接管、依赖或关闭事件时不绘制相关关系。重新打开页面可恢复已入库历史。进程被强杀或数据库写入中断时可能只剩最后一次观察，不能由此判断实际存活。当前没有断点补采、源事件去重和多机合并。
+
+最终事件的 usage 只接收 input_tokens、output_tokens、thinking_tokens、cache_read_tokens 和 total_tokens 非负安全整数，以 seq 关联。/events 返回 runs 和 rankings，对任务的当前 assessment 附在该任务第一轮记录上。详见[评分规则](SCORING.md)。
+
+## 标题与信号
+
+创建任务时可直接使用简短中文别名。已有别名可单独设置显示标题，例如：
+
+```sh
+python3 board.py title foldfall-level-02-polish 逆时钟塔优化 art-assets 场景美术制作
+python3 board.py title foldfall-level-02-polish 逆时钟塔优化 gameplay 跳跃与碰撞优化
+```
+
+显示标题为 1–10 个字符，至少包含一个汉字。轮次前缀单独显示。任务标题和分工标题以 taskTitle、workTitle 随运行记录返回。改名不改变 task、work、run 或验收记录，同一分工的重试共享标题。请使用可公开展示的文字。
+
+每条连线独立读取回放时刻可见的最后一个事件。init 和 step 从主控流向 agy，submitted 从 agy 返回主控，直至验收结论出现。该区间包含排队等待复核的时间，无法判断主控是否正在阅读。其他状态保持静止。
+
+## 轮次原因
+
+节点详情按事件序号展示说明。脚本未完成时只提取已知分类和次数，原始错误及路径不入库。主控退回时使用 `python3 board.py review RUN_ID rejected --reason "脱敏说明"`。旧的 failed 或 rejected 轮次可用 `python3 board.py explain RUN_ID "脱敏说明"` 补录一次，状态、评分与事件时间不变。说明会进入本地页面和快照，请仅写可展示的短句。
+
+## 委派提示词
+
+`board.py run --save-prompt TASK WORK DELEGATE ...` 会按 run 将交给委派脚本的 UTF-8 标准输入原样保存在本机 run_prompts 表。每次重试独立保存，不含脚本另行拼接的规则。未启用时保留原有标准输入转发方式。留存前请移除敏感内容，正文未经自动脱敏。
+
+本机节点详情展开时通过同源 GET /prompt/RUN_ID 单独读取，需带 X-Board-Prompt: 1 请求头。未留存返回 JSON null。正文不参与评分或诊断，不进入首页数据、/events 或离线快照。同一台机器上的其他进程仍可能读取数据库或本地接口。
+
+## 数据边界
+
+数据库默认位于被 Git 忽略的 data 目录。任务与分工仅填不敏感别名。CLI 原始回答、路径、会话 ID 和工具参数不入库。原始 stdout 仍交给调用者，不应重定向到公开材料。采集失败写 stderr，正常子进程的输出和退出码继续透传。预览仅绑定本机回环地址，本机其他进程可能读取，无跨用户鉴权。
+
+## 后续协议（尚未实现）
+
+宿主提供 agent_id 和 parent_agent_id 表示可验证的委派关系。当前视图仅标注已知调用路径，不能用分工别名推断真实实例数。
+
+- 返工需记录前序 run、验收事件与新 run 的关联。原会话续问时仍传递 CLI 的 conversation 参数。
+- 接管需记录交出与接手的执行实例、工作项和新 run。主控亲自修复可复用主控实例 ID。
+- 退回上游需明确给出失效依赖，单独记录阻塞、重新验证和解除阻塞。回退工作流不触发代码回滚。
+- 自验、独立复核、任务关闭需要单独的来源和事件。不能从文本相似度或成功退出自动推导。
