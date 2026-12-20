@@ -81,9 +81,34 @@ const summarize=(task,runs)=>{
   return {task,title:runs[0].taskTitle,runs,first,elapsed,last:first+elapsed,initial,pending,models:[...new Set(runs.map(modelName))],state,color,
     covered:totals.length,tokens:agyTokens,leadTokens,baselineTokens,totalTokens,gptSaved,totalSaved,report}
 }
+// Theme follows this browser. Navigation belongs to the current tab only.
+const themeKey='melon-board.theme', pageKey='melon-board.page'
+function readSetting(storage,key){
+  try{return JSON.parse(globalThis[storage].getItem(key))}
+  catch{return null} // Storage may be disabled or contain an old, invalid value.
+}
+function saveSetting(storage,key,value){
+  try{globalThis[storage].setItem(key,JSON.stringify(value))}
+  catch{ /* Keep the current view usable when browser storage is unavailable. */ }
+}
+function restorePage(){
+  const saved=readSetting('sessionStorage',pageKey)
+  if(!saved)return {}
+  if(saved.screen==='task'){
+    const runs=seed.runs.filter(r=>r.task===saved.task)
+    if(!runs.length)return {screen:'history'}
+    const index=runs.findIndex(r=>r.run===saved.run)
+    return {screen:'task',task:saved.task,detail:saved.detail===true,
+      view:[0,1,2].includes(saved.view)?saved.view:0,
+      chosen:saved.run===null?0:index<0?1:index+1,panel:saved.panel===true}
+  }
+  if(saved.screen==='policy')return {screen:'policy',policyTab:[0,1,2].includes(saved.policyTab)?saved.policyTab:0}
+  return ['home','history','analysis'].includes(saved.screen)?{screen:saved.screen}:{}
+}
+const savedTheme=readSetting('localStorage',themeKey)
 const app=Vue.createApp({
   data:()=>({live:seed.live,offline:false,rows:parse(seed.runs),task:seed.runs.at(-1)?.task,
-    lookup:'',theme:'Light',paused:false,showRecent:true,windowSize:seed.runs.length>20?20:0,
+    lookup:'',theme:['Light','Dark','System'].includes(savedTheme)?savedTheme:'Light',paused:false,showRecent:true,windowSize:seed.runs.length>20?20:0,
     menu:[['home','总览','layout'],['history','任务中心','layers'],['policy','代理策略','tree'],['analysis','数据分析','bars']],
     strategy:seed.strategy,policyTab:0,finding:null,
     grading:'全部',
@@ -92,8 +117,14 @@ const app=Vue.createApp({
     tokens:[['input_tokens','输入'],['output_tokens','输出'],['thinking_tokens','思考'],['cache_read_tokens','缓存读取'],['total_tokens','总计']],
     dimensions:[['quality','交付质量',50],['speed','时效',20],['rework','返工控制',15],['economy','用量节约',15]],
     view:0,panel:innerWidth>850,chosen:1,query:'',cursor:null,speed:4,playing:false,
-    offsets:{},x:0,y:0,z:baseScale,w:0,h:0,drag:null}),
+    offsets:{},x:0,y:0,z:baseScale,w:0,h:0,drag:null,...restorePage()}),
   computed:{
+    pageState(){
+      const screen=this.screen
+      if(screen==='task')return {screen,task:this.task,detail:this.detail,view:this.view,
+        run:this.runs[this.chosen-1]?.run??null,panel:this.panel}
+      return screen==='policy'?{screen,policyTab:this.policyTab}:{screen}
+    },
     zoom(){return this.z/baseScale},
     summaries(){
       const groups=new Map()
@@ -398,6 +429,8 @@ const app=Vue.createApp({
     }
   },
   watch:{
+    theme(value){saveSetting('localStorage',themeKey,value)},
+    pageState(value){saveSetting('sessionStorage',pageKey,value)},
     'names.length'(){this.$nextTick(this.fit)},
     detail(){this.observe()},
     task(){this.observe()}

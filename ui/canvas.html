@@ -25,10 +25,10 @@
   </div>
 </div>
 <div class="workspace">
-<header>
+<header :class="{compact:detail}">
   <button title="折叠菜单" class="box" @click="collapsed=!collapsed"><icon name="panel"></icon></button>
   <button v-if="screen!=='home'" @click="screen==='task'?returnToTasks():go('home')" class="box">‹　{{screen==='task'?'任务中心':'总览'}}</button>
-  <b v-if="screen==='task'">{{active.title}}</b>
+  <b v-if="screen==='task'" :title="active.title">{{active.title}}</b>
   <span class="sync" :class="{down:offline,quiet:!live||paused}"><i></i>{{offline?'连接中断':!live?'SNAPSHOT':paused?'PAUSED':'LIVE'}}</span>
   <div class="push"></div>
   <label class="search push" v-if="detail"><icon name="search"></icon><input placeholder="搜索分工或轮次" v-model="query" @keydown.enter="find()" @keydown.esc="query=''">
@@ -224,7 +224,9 @@
 </div></div>
 <template v-else-if="active">
 <div class="tabs line"><button :class="{selected:!detail}" @click="tab(false)">执行概况</button><button :class="{selected:detail}" @click="tab(true)">执行详情</button>
-<small class="push">{{active.runs.length}} 轮委派　·　<span :title="exactTitle(active.leadTokens)">GPT {{num(active.leadTokens)}}</span>　·　<span :title="exactTitle(active.tokens)">AGY {{num(active.tokens)}}</span></small></div>
+<small class="push"><span v-if="detail" class="task-date">{{stamp(first).slice(0,10)}}　·　Codex → Antigravity　·　</span>{{active.runs.length}} 轮委派　·　<span :title="exactTitle(active.leadTokens)">GPT {{num(active.leadTokens)}}</span>　·　<span :title="exactTitle(active.tokens)">AGY {{num(active.tokens)}}</span></small>
+<div v-if="detail" class="stats"><div v-for="s in stats" :style="{color:s.color}"><i></i>{{s.label}} <b>{{s.count}}</b></div></div>
+</div>
 <div class="scroll" :key="task" v-if="!detail"><div class="wrap">
 <div class="headline line"><h1>{{active.title}}</h1><span class="tag" :style="{color:active.color}">{{active.state}}</span><button class="push box" @click="tab(true)">查看画布 →</button></div>
 <div class="metrics">
@@ -256,10 +258,6 @@
 </div><small>— 表示未上报，缺失不按 0 计入且不推断费用。思考与缓存可能已计入输入或输出，AGY 总量取 CLI 最终值。模型分为主控对本轮的评价。</small></article>
 </div></div>
 <template v-else>
-<section>
-  <div><h1>{{active.title}}</h1><small>{{stamp(first).slice(0,10)}}　·　Codex → Antigravity　·　{{runs.length}} 轮委派</small></div>
-  <div class="stats push"><div v-for="s in stats" :style="{color:s.color}"><i></i>{{s.label}} <b>{{s.count}}</b></div></div>
-</section>
 <main>
   <div id="area" ref="area">
     <div class="toolbar">
