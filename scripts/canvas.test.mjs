@@ -18,6 +18,52 @@ function board(runs,component=()=>{},storage={}) {
 const row=(run,work,start,...events)=>({task:'test',run,work,
   events:['start',...events].map((kind,i)=>({kind,at:new Date(start+i).toISOString()}))})
 
+test('live controls wait for acknowledgement and disappear during replay or offline',()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  const v=board([record])
+  assert.ok(!v.canControl)
+  v.live=true
+  assert.ok(v.canControl)
+  v.controlNotes.r={extra:0,minutes:5,pending:true}
+  assert.ok(v.awaitingControl)
+  v.rows[0].events[1].timeout.extra_seconds=300
+  assert.equal(v.controlNote,'加时已生效')
+  assert.ok(!v.awaitingControl)
+  v.seek(101)
+  assert.ok(!v.canControl)
+  v.latest()
+  v.offline=true
+  assert.ok(!v.canControl)
+})
+
+test('a late extension error does not replace a newer stop request',async()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  let fail
+  const fetch=(_url,opts)=>JSON.parse(opts.body).minutes
+    ?new Promise((_,reject)=>{fail=reject}):Promise.resolve({ok:true})
+  const v=board([record],undefined,{fetch,AbortSignal,confirm:()=>true})
+  const first=v.changeTime(5)
+  await v.changeTime(0)
+  fail(new Error('late response'))
+  await first
+  assert.equal(v.controlNotes.r.minutes,0)
+  assert.ok(v.awaitingControl)
+  v.rows[0].events[1].timeout.reason='stopped'
+  assert.equal(v.controlNote,'已停止委派')
+})
+
+test('executor confirmation supersedes a lost HTTP response',async()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  const v=board([record],undefined,{AbortSignal,fetch:async()=>{throw Error('offline')}})
+  await v.changeTime(10)
+  assert.match(v.controlNote,/未收到响应/)
+  v.rows[0].events[1].timeout.extra_seconds=600
+  assert.equal(v.controlNote,'加时已生效')
+})
+
 test('each dispatch has its own edge, outcome and replay selection',()=>{
   const view=board([row('a','design',1,'failed'),row('b','design',4,'submitted','rejected'),
     row('c','design',7,'submitted','accepted')])
@@ -181,6 +227,43 @@ test('prompt reads are on demand, scoped to one run and retryable',async()=>{
   assert.deepEqual(calls,['/prompt/a','/prompt/a','/prompt/b'])
 })
 
+test('prompt context follows the linked version, including historical handoffs, never a sibling',()=>{
+  const v=board([row('a','contract',1,'submitted','accepted'),row('b','contract',4,'failed')])
+  const plan=version=>({version,goal:'目标'+version,criteria:{check:'审查'+version},
+    works:{contract:{criteria:['check'],scope:'接口'}}})
+  const doc={task:'test',runs:[],decisions:[plan(1),plan(2)],missing:[],
+    handoffs:[{run:'a',work:'contract',version:1,source:'historical',summary:'已核对',stale:true}]}
+  v.documents=[doc]
+  assert.equal(v.currentBrief.goal,'目标1')
+  assert.equal(v.currentBrief.summary,'已核对')
+  assert.equal(v.currentBrief.criteria[0],'审查1')
+  assert.equal(v.currentBrief.stale,true)
+  v.chosen=2
+  assert.equal(v.currentBrief,null)
+  doc.runs.push({run:'b',work:'contract',version:2})
+  assert.equal(v.currentBrief.goal,'目标2')
+  assert.equal(v.currentBrief.summary,undefined)
+  v.cursor=5
+  assert.equal(v.currentBrief,null)
+  v.cursor=null
+  doc.runs[0].author='a'
+  assert.equal(v.currentBrief,null)
+})
+
+test('diagnosis prioritizes current evidence and keeps history separate',()=>{
+  const v=board([row('a','work',1,'failed')])
+  v.strategy={optimization:{drafts:[],history:[{stale:true}]}}
+  v.analysis={report:{suggestions:[]},stale:false}
+  assert.equal(v.stageCount,0)
+  assert.equal(v.diagnosisTitle,'建议保持当前策略')
+  assert.equal(v.diagnosisHistory.length,1)
+  v.strategy.optimization.drafts.push({profile:'review'})
+  assert.equal(v.diagnosisTitle,'有 1 项建议待复核')
+  v.analysis.stale=true
+  assert.equal(v.diagnosisTitle,'等待重新分析')
+  assert.equal(v.drafts.length,0)
+})
+
 test('lead panel only totals agent usage visible at replay time',()=>{
   const r=row('a','开发',1,'init','submitted','accepted')
   r.events[2].usage={total_tokens:1200}
@@ -335,6 +418,48 @@ test('phase, deadline, retry and acceptance reflect only the visible events',()=
   assert.equal(v.node.relation,'R2 重试通过')
   assert.equal(v.fixed({idle_seconds:60,max_seconds:60}),true)
   assert.equal(v.fixed({mode:'dynamic',idle_seconds:60,max_seconds:60}),false)
+})
+
+test('independent rejection keeps its score when the lead takes over',()=>{
+  const author=row('author','code',1,'submitted','rejected')
+  author.events[1].selected_model='author-model'
+  author.audit={reviewer:'review',verified:true,rev:'abc'}
+  author.takeover={at:new Date(4).toISOString()}
+  author.assessment={score:44,scores:{author:44},rework_runs:[]}
+  const v=board([author])
+  assert.equal(v.models[0].score,'44.0')
+  assert.equal(v.reliability.find(a=>a.name==='Antigravity').takeovers,1)
+  v.rows[0].audit.verified=false
+  assert.equal(v.models.length,0)
+})
+
+test('drafts require explicit consent and live current evidence',async()=>{
+  const log=[]
+  let accepted=false
+  const v=board([],()=>{},{
+    confirm:()=>accepted,
+    fetch:async(url,options)=>{log.push({url,options});return {ok:false,json:async()=>({error:'已过期'})}}
+  })
+  const change={profile:'review',field:'idle',old:5,value:7}
+  v.analysis={stale:false}
+  v.strategy={optimization:{key:'proof',drafts:[change]}}
+  v.refresh=async()=>{}
+  accepted=true
+  await v.applyDraft(change)
+  v.live=true
+  v.analysis.stale=true
+  assert.equal(v.drafts.length,0)
+  await v.applyDraft(change)
+  v.analysis.stale=false
+  accepted=false
+  await v.applyDraft(change)
+  assert.equal(log.length,0)
+  accepted=true
+  await v.applyDraft(change)
+  assert.equal(log.length,1)
+  assert.equal(log[0].url,'/apply-draft')
+  assert.deepEqual(JSON.parse(log[0].options.body),{key:'proof',change})
+  assert.equal(v.draftMessage,'已过期')
 })
 
 test('quality excludes unverified outputs even if legacy scores exist',()=>{

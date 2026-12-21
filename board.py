@@ -3,8 +3,9 @@ import argparse
 import threading
 from policy_store import update_policy
 import routing
+from delegation.core import MAX_EXTENDED_SECONDS
 from delegation import decision, diagnostics
-from analytics import worker
+from analytics import worker, advisor
 import coding
 import base64
 import json
@@ -24,7 +25,7 @@ from scoring import assess, rankings, filter_reports
 from strategy import SCHEMA as POLICY_SCHEMA, strategy, save_review, policy_snapshot
 
 DEFAULT = Path(__file__).resolve().parent / "data" / "events.db"
-SCHEMA = decision.SCHEMA + coding.SCHEMA + """
+SCHEMA = decision.SCHEMA + coding.SCHEMA + advisor.SCHEMA + """
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY, task TEXT NOT NULL, work TEXT NOT NULL,
   run TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT NOT NULL,
@@ -423,6 +424,14 @@ def history(db):
         runs[author]["audit"] = dict(reviewer=reviewer,rev=rev,verdict=verdict)
         if reviewer:
             runs[reviewer]["reviews"] = author
+            runs[author]["audit"]["verified"] = bool(
+                rev and reviewer != author and runs[reviewer]["task"] == runs[author]["task"]
+                and runs[reviewer]["events"][-1]["kind"] == "accepted")
+    for run, work, plan in db.execute("""SELECT l.run,l.work,d.plan FROM task_run_links l
+            JOIN task_decisions d USING(task,revision)"""):
+        role = json.loads(plan)["works"].get(work, {}).get("role")
+        if role:
+            runs[run]["role"] = role
     reports = dict(db.execute(
         "SELECT a.task, a.report FROM assessments a JOIN events e ON e.task=a.task "
         "GROUP BY a.task HAVING MAX(e.seq)=a.through_seq"))
@@ -464,8 +473,12 @@ def dashboard(db, runs):
     documents = [decision.view(db, row["task"]) for row in decision.summary(db)] if db else []
     name = db.execute("PRAGMA database_list").fetchone()[2] if db else None
     snapshot = policy_snapshot(policy_path(Path(name)) if name else None)
-    return dict(runs=runs, rankings=rankings(runs), strategy=strategy(db, runs, snapshot),
-                documents=documents, analysis=worker.latest(db) if db else None)
+    state = strategy(db, runs, snapshot)
+    analysis = worker.latest(db) if db else None
+    if db:
+        state["optimization"] = advisor.advice(db, state, analysis)
+    return dict(runs=runs, rankings=rankings(runs), strategy=state,
+                documents=documents, analysis=analysis)
 
 
 def page(runs, live=False, db=None):
@@ -486,10 +499,35 @@ def page(runs, live=False, db=None):
             .replace("__DATA__", payload))
 
 
+def control(db, body):
+    run, minutes = body.get("run"), body.get("minutes")
+    if not isinstance(run, str) or not re.fullmatch("[a-f0-9]{32}", run) or type(minutes) is not int or minutes not in (0, 5, 10):
+        raise ValueError("无效的控制请求")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT kind,policy FROM events LEFT JOIN event_timeouts USING(seq) "
+                         "WHERE run=? ORDER BY seq DESC LIMIT 1", (run,)).fetchone()
+        if not row or row[0] not in ("init", "step") or not row[1]:
+            raise RuntimeError("任务不在执行中")
+        timer = json.loads(row[1])
+        fixed = timer.get("mode") == "fixed" if "mode" in timer else timer["idle_seconds"] == timer["max_seconds"]
+        if not timer.get("controllable") or "extra_seconds" not in timer or (minutes and fixed):
+            raise RuntimeError("本轮不支持该操作")
+        extra = timer["extra_seconds"]
+        previous = db.execute("SELECT extra,stop FROM run_controls WHERE run=?", (run,)).fetchone()
+        if previous and (previous[1] or (minutes and previous[0] != extra)):
+            raise RuntimeError("请求已发送，请等待脚本响应")
+        if minutes and (type(body.get("extra")) is not int or body["extra"] != extra
+                        or timer["max_seconds"] + minutes*60 > MAX_EXTENDED_SECONDS):
+            raise RuntimeError("时限有更新或已达 24 小时上限")
+        db.execute("INSERT OR REPLACE INTO run_controls VALUES(?,?,?)", (run, extra + minutes*60, int(not minutes)))
+    return {"pending": True}
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         host = f"127.0.0.1:{self.server.server_port}"
-        if (self.path not in ("/policy", "/routes") or self.headers.get("Host") != host
+        if (self.path not in ("/policy", "/routes", "/control", "/apply-draft") or self.headers.get("Host") != host
                 or self.headers.get("Origin") != "http://" + host or self.headers.get("X-Board-Action") != "1"
                 or self.headers.get_content_type() != "application/json"):
             self.send_error(403)
@@ -511,6 +549,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise RuntimeError("策略版本已变化，请刷新")
                 routing.save(path, policy, body["routes"])
                 result = routing.routes(path)
+            elif self.path == "/apply-draft":
+                with closing(connect(self.server.path)) as db:
+                    frame = dashboard(db, history(db))
+                    result = advisor.apply_draft(db, frame["strategy"], frame["analysis"],
+                                                 policy_path(self.server.path), body)
+            elif self.path == "/control":
+                with closing(connect(self.server.path)) as db:
+                    result = control(db, body)
             elif self.path == "/policy":
                 if set(body) not in ({"version", "profiles"}, {"version", "rollback"}):
                     raise ValueError("策略字段无效")
@@ -677,7 +723,9 @@ def main():
     label.add_argument("work", nargs="?", type=alias)
     label.add_argument("work_title", nargs="?")
     sub.add_parser("recommend")
-    sub.add_parser("diagnose")
+    sub.add_parser("suggest", help="查看当前证据支持的策略草稿")
+    diagnose = sub.add_parser("diagnose")
+    diagnose.add_argument("--model", choices=["qwen3.8-flash"], help="授权使用千问订阅对匿名模型对照做独立诊断")
     sub.add_parser("snapshot")
     sub.add_parser("serve").add_argument("--port", type=int, default=0)
     args = parser.parse_args()
@@ -686,6 +734,9 @@ def main():
             return dispatch(args, parser)
         except ValueError as exc:
             parser.error(str(exc))
+    if args.action == "suggest" or (args.action == "diagnose" and args.model):
+        import model_catalog
+        routing.CATALOG = model_catalog.discover()
     db = connect(args.db)
     try:
         if args.action == "analyze":
@@ -731,6 +782,15 @@ def main():
                 parser.error(str(exc))
         elif args.action == "recommend":
             print(json.dumps(rankings(history(db)), ensure_ascii=False, indent=2))
+        elif args.action == "suggest":
+            opt = dashboard(db, history(db))["strategy"]["optimization"]
+            print(json.dumps(dict(key=opt["key"], drafts=opt["drafts"]), ensure_ascii=False, indent=2))
+        elif args.action == "diagnose" and args.model:
+            try:
+                result = advisor.diagnose(db, args.model, lambda: dashboard(db, history(db)))
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            except ValueError as exc:
+                parser.error(str(exc))
         elif args.action == "snapshot":
             print(page(history(db), db=db))
         elif args.action == "diagnose":

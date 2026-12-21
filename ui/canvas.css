@@ -406,9 +406,9 @@ select option{background:var(--paper)}
 .policyNav,.routing,.history:has(.dispatch){margin-bottom:20px}
 .policyNav,.refs{flex-wrap:wrap}
 .routing{padding:16px 18px}
-.routeIntro,.evidenceStats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
-.routeIntro>div+div,.evidenceStats>div+div{border-left:1px solid var(--line);padding-left:16px}
-.routeIntro b,.evidenceStats strong{display:block;font-size:16px;margin-top:5px}
+.routeIntro{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.routeIntro>div+div{border-left:1px solid var(--line);padding-left:16px}
+.routeIntro b{display:block;font-size:16px;margin-top:5px}
 .routeIntro p,.sources p{font-size:12px;color:var(--sub);margin:4px 0;line-height:1.6}
 .ruleStrip{margin:12px 0;display:flex;flex-wrap:wrap;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:9px;overflow:hidden}
 .ruleStrip span{flex:1 1 246px;padding:10px;background:var(--bg);font-size:12px;color:var(--sub)}
@@ -423,20 +423,47 @@ select option{background:var(--paper)}
 .insight+.insight{border-top:1px solid var(--line);border-radius:0}
 .insight small{white-space:nowrap}
 .insight .mark{width:6px;height:6px;background:var(--warn);border-radius:50%;flex:none}
-.evidenceStats{grid-template-columns:repeat(4,1fr)}
-.evidenceStats strong{font-size:20px}
-.finding{padding:17px 20px}
-.finding.focused{border-color:var(--sub)}
 .action{background:var(--bg);border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.65}
 .refs{margin-top:10px}
 .refs .box{margin:0}
 @media(max-width:780px){
   .routeIntro{grid-template-columns:1fr}
-  .evidenceStats{grid-template-columns:1fr 1fr}
-  .routeIntro>div+div,.evidenceStats>div+div{border:none;padding:0}
+  .routeIntro>div+div{border:none;padding:0}
   .policyNav .push{margin-left:0}
 }
 
+.diagnosis{background:var(--paper);border:1px solid var(--line);border-radius:14px;overflow:hidden;overflow-wrap:anywhere}
+.diagnosis-head{padding:24px}
+.diagnosis-head small{font-weight:500;color:var(--sub)}
+.diagnosis-head h2{font-size:21px;font-weight:650;margin:10px 0 6px;letter-spacing:-.3px}
+.diagnosis p,.diagnosis-body{font-size:13px;line-height:1.7;color:var(--sub)}
+.diagnosis p{margin:4px 0}
+.diagnosis p[role=status]{color:var(--focus)}
+.diagnosis-row,.diagnosis-entry+.diagnosis-entry{border-top:1px solid var(--line)}
+.diagnosis summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;padding:16px 24px;font-size:14px;font-weight:550}
+.diagnosis summary::-webkit-details-marker{display:none}
+.diagnosis summary:hover{background:var(--bg)}
+.diagnosis summary::before{content:'';flex:none;width:6px;height:6px;border-right:1.5px solid var(--sub);border-bottom:1.5px solid var(--sub);transform:rotate(-45deg);margin-right:4px}
+.diagnosis details[open]>summary::before{transform:rotate(45deg)}
+.diagnosis summary small{margin-left:auto;font-size:12px;font-weight:400;text-align:right;color:var(--sub)}
+.diagnosis .recommendation summary small{color:var(--focus)}
+.diagnosis-body{padding:0 24px 18px 44px}
+.diagnosis-body b{color:var(--ink)}
+.diagnosis-body button.solid{margin-top:10px}
+.diagnosis-entry summary{font-size:13px;padding:10px 0}
+.diagnosis-entry[open]{padding-bottom:10px}
+.diagnosis-stats{margin:0 0 12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 20px}
+.diagnosis-stats dd{margin:0;font-size:16px;font-weight:600;color:var(--ink)}
+@media(max-width:660px){
+ .diagnosis-head,.diagnosis summary{padding:14px}
+ .diagnosis-body{padding:0 14px 14px}
+ .diagnosis-entry summary{padding-inline:0}
+ .diagnosis summary span{flex:1}
+ .diagnosis summary small{max-width:48%}
+}
+.prompt-brief small{display:block;color:var(--sub);margin-bottom:10px}
+.prompt-brief .prompt-part strong{font-size:11px;color:var(--sub)}
+.prompt-brief .prompt-part p{font-size:13px;color:var(--ink);line-height:1.6}
 .run-prompt{margin:12px 0;border:1px solid var(--border);border-radius:9px;font-size:13px}
 .run-prompt summary{cursor:pointer;padding:10px 12px;font-weight:600}
 .run-prompt summary small{float:right;font-weight:400}

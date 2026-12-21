@@ -85,3 +85,38 @@ class PolicyIntegration(unittest.TestCase):
         self.post("/routes", dict(version=1, routes=before["models"]["routes"]))
         self.assertEqual(routing.preflight(frozen, self.policy)[1]["model"], "qwen3.8-flash")
         self.assertEqual(routing.preflight(command, self.policy)[1]["engine"], "agy")
+
+    def test_confirm_current_draft_once_and_invalidate_on_new_route_evidence(self):
+        policy = dict(mode="dynamic", version=0, profile="review", idle_seconds=300,
+                      max_seconds=600, deadline_seconds=300, grace_seconds=120)
+        for index in range(3):
+            task = "trial" + str(index)
+            key = (task, "audit", task)
+            board.append(self.db, key, "start")
+            with self.db:
+                self.db.execute("INSERT INTO run_routes VALUES(?,?,?,?)", (task, "review", None, None))
+            if index < 2:
+                board.append(self.db, key, "failed", timeout=dict(policy, reason="idle"))
+            else:
+                board.append(self.db, key, "submitted", timeout=policy)
+
+        def current():
+            board.worker.refresh(self.db, board.history)
+            opt = board.dashboard(self.db, board.history(self.db))["strategy"]["optimization"]
+            return dict(key=opt["key"], change=opt["drafts"][0])
+
+        previous = current()
+        self.assertEqual(previous["change"]["value"], 7)
+        with self.db:
+            self.db.execute("INSERT INTO run_resolutions VALUES('trial0',?)", (json.dumps({"capability":"files"}),))
+        self.assertTrue(board.worker.latest(self.db)["stale"])
+        self.post("/apply-draft", previous, status=409)
+        body = current()
+        self.post("/apply-draft", previous, status=409)
+        self.post("/apply-draft", body, origin="https://example.invalid", status=403)
+        self.assertTrue(self.post("/apply-draft", body)["saved"])
+        self.post("/apply-draft", body, status=409)
+        state = board.dashboard(self.db, board.history(self.db))["strategy"]
+        self.assertEqual(state["timeouts"]["version"], 1)
+        self.assertEqual(state["timeouts"]["profiles"]["review"]["idle"], 7)
+        self.assertEqual(state["optimization"]["drafts"], [])
