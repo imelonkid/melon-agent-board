@@ -18,6 +18,52 @@ function board(runs,component=()=>{},storage={}) {
 const row=(run,work,start,...events)=>({task:'test',run,work,
   events:['start',...events].map((kind,i)=>({kind,at:new Date(start+i).toISOString()}))})
 
+test('live controls wait for acknowledgement and disappear during replay or offline',()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  const v=board([record])
+  assert.ok(!v.canControl)
+  v.live=true
+  assert.ok(v.canControl)
+  v.controlNotes.r={extra:0,minutes:5,pending:true}
+  assert.ok(v.awaitingControl)
+  v.rows[0].events[1].timeout.extra_seconds=300
+  assert.equal(v.controlNote,'加时已生效')
+  assert.ok(!v.awaitingControl)
+  v.seek(101)
+  assert.ok(!v.canControl)
+  v.latest()
+  v.offline=true
+  assert.ok(!v.canControl)
+})
+
+test('a late extension error does not replace a newer stop request',async()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  let fail
+  const fetch=(_url,opts)=>JSON.parse(opts.body).minutes
+    ?new Promise((_,reject)=>{fail=reject}):Promise.resolve({ok:true})
+  const v=board([record],undefined,{fetch,AbortSignal,confirm:()=>true})
+  const first=v.changeTime(5)
+  await v.changeTime(0)
+  fail(new Error('late response'))
+  await first
+  assert.equal(v.controlNotes.r.minutes,0)
+  assert.ok(v.awaitingControl)
+  v.rows[0].events[1].timeout.reason='stopped'
+  assert.equal(v.controlNote,'已停止委派')
+})
+
+test('executor confirmation supersedes a lost HTTP response',async()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  const v=board([record],undefined,{AbortSignal,fetch:async()=>{throw Error('offline')}})
+  await v.changeTime(10)
+  assert.match(v.controlNote,/未收到响应/)
+  v.rows[0].events[1].timeout.extra_seconds=600
+  assert.equal(v.controlNote,'加时已生效')
+})
+
 test('each dispatch has its own edge, outcome and replay selection',()=>{
   const view=board([row('a','design',1,'failed'),row('b','design',4,'submitted','rejected'),
     row('c','design',7,'submitted','accepted')])

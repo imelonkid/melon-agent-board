@@ -423,6 +423,16 @@
           <p v-if="!fixed(node.limit)">无进展 / 总时限<b>{{duration(node.limit.idle_seconds*1000)}} / {{duration(node.limit.max_seconds*1000)}}</b></p>
           <p v-if="node.limit.grace_used||node.limit.extra_seconds">延时记录<b>{{node.limit.grace_used?'已宽限 ':''}}{{node.limit.extra_seconds?'追加 '+node.limit.extra_seconds+' 秒':''}}</b></p>
         </template>
+        <div v-if="canControl">
+          <p>距当前时限约<b>{{duration(Math.max(0,node.limit.deadline_seconds*1000-elapsed(current)))}}</b></p>
+          <div class="segments">
+            <template v-if="!fixed(node.limit)">
+              <button v-for="m in [5,10]" :disabled="node.limit.max_seconds+m*60>86400||awaitingControl" @click="changeTime(m)">+{{m}} 分钟</button>
+            </template>
+            <button @click="changeTime(0)">停止委派</button>
+          </div>
+        </div>
+        <small v-if="controlNote" role="status">{{controlNote}}</small>
         <div class="run-reason" v-if="failureOf(current)||current.events.at(-1).reason || ['failed','rejected'].includes(current.events.at(-1).kind)">
           <b>{{current.events.at(-1).kind==='failed'?'未完成原因':current.events.at(-1).kind==='rejected'?'验收未通过原因':'验收说明'}}</b>
           <div v-if="failureOf(current)">{{failureOf(current).label}}</div>

@@ -122,7 +122,7 @@ function restorePage(){
 }
 const savedTheme=readSetting('localStorage',themeKey)
 const app=Vue.createApp({
-  data:()=>({live:seed.live,offline:false,rows:parse(seed.runs),task:seed.runs.at(-1)?.task,
+  data:()=>({controlNotes:{},live:seed.live,offline:false,rows:parse(seed.runs),task:seed.runs.at(-1)?.task,
     lookup:'',theme:['Light','Dark','System'].includes(savedTheme)?savedTheme:'Light',paused:false,showRecent:true,windowSize:seed.runs.length>20?20:0,
     menu:[['home','总览','layout'],['history','任务中心','layers'],['documents','任务交接','list'],['policy','代理策略','tree'],['analysis','数据分析','bars']],
     documents:seed.documents||[],analysis:seed.analysis,
@@ -140,6 +140,23 @@ const app=Vue.createApp({
       if(screen==='task')return {screen,task:this.task,detail:this.detail,view:this.view,
         run:this.runs[this.chosen-1]?.run??null,panel:this.panel}
       return screen==='policy'?{screen,policyTab:this.policyTab}:{screen}
+    },
+    canControl(){
+      return this.live&&!this.offline&&this.cursor===null&&this.current&&!done(this.current)&&
+        this.node.limit?.controllable&&isNum(this.node.limit.extra_seconds)
+    },
+    awaitingControl(){
+      const note=this.controlNotes[this.current?.run]
+      return note?.pending&&(!note.minutes||this.node.limit.extra_seconds===note.extra)
+    },
+    controlNote(){
+      const note=this.controlNotes[this.current?.run]
+      if(!note||this.cursor!==null)return ''
+      if(this.node.limit?.reason==='stopped')return '已停止委派'
+      if(note.minutes&&this.node.limit?.extra_seconds>=note.extra+note.minutes*60)return '加时已生效'
+      if(!note.pending)return note.message
+      if(done(this.current))return '本轮已结束，操作未确认'
+      return '请求已发送，等待执行端确认'
     },
     zoom(){return this.z/baseScale},
     summaries(){
@@ -395,6 +412,18 @@ const app=Vue.createApp({
     ordinal(r){return this.runs.filter(a=>a.work===r.work).findIndex(a=>a.run===r.run)+1},
     pct(ms){return (ms-this.first)*100/(this.last-this.first||1)+'%'},
     traceSeek(e){const rect=e.currentTarget.getBoundingClientRect();this.seek(Math.round(this.first+(this.last-this.first)*(e.clientX-rect.left)/rect.width))},
+    async changeTime(minutes){
+      const run=this.current.run,extra=this.node.limit.extra_seconds
+      if(this.awaitingControl&&(minutes||!this.controlNotes[run].minutes))return
+      if(!minutes&&!confirm('停止本轮委派？已经写入的文件将保留。'))return
+      this.controlNotes[run]={extra,minutes,pending:true}
+      const note=this.controlNotes[run]
+      try{
+        const res=await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json','X-Board-Action':'1'},
+          body:JSON.stringify({run,minutes,extra}),signal:AbortSignal.timeout(5000)})
+        if(!res.ok)Object.assign(note,{pending:false,message:(await res.json()).error})
+      }catch{Object.assign(note,{pending:false,message:'未收到响应，请核对本轮状态后再操作'})}
+    },
     setTheme(v){
       this.theme=v
       document.documentElement.dataset.theme=v.toLowerCase()

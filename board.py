@@ -3,6 +3,7 @@ import argparse
 import threading
 from policy_store import update_policy
 import routing
+from delegation.core import MAX_EXTENDED_SECONDS
 from delegation import decision, diagnostics
 from analytics import worker
 import coding
@@ -486,10 +487,35 @@ def page(runs, live=False, db=None):
             .replace("__DATA__", payload))
 
 
+def control(db, body):
+    run, minutes = body.get("run"), body.get("minutes")
+    if not isinstance(run, str) or not re.fullmatch("[a-f0-9]{32}", run) or type(minutes) is not int or minutes not in (0, 5, 10):
+        raise ValueError("无效的控制请求")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT kind,policy FROM events LEFT JOIN event_timeouts USING(seq) "
+                         "WHERE run=? ORDER BY seq DESC LIMIT 1", (run,)).fetchone()
+        if not row or row[0] not in ("init", "step") or not row[1]:
+            raise RuntimeError("任务不在执行中")
+        timer = json.loads(row[1])
+        fixed = timer.get("mode") == "fixed" if "mode" in timer else timer["idle_seconds"] == timer["max_seconds"]
+        if not timer.get("controllable") or "extra_seconds" not in timer or (minutes and fixed):
+            raise RuntimeError("本轮不支持该操作")
+        extra = timer["extra_seconds"]
+        previous = db.execute("SELECT extra,stop FROM run_controls WHERE run=?", (run,)).fetchone()
+        if previous and (previous[1] or (minutes and previous[0] != extra)):
+            raise RuntimeError("请求已发送，请等待脚本响应")
+        if minutes and (type(body.get("extra")) is not int or body["extra"] != extra
+                        or timer["max_seconds"] + minutes*60 > MAX_EXTENDED_SECONDS):
+            raise RuntimeError("时限有更新或已达 24 小时上限")
+        db.execute("INSERT OR REPLACE INTO run_controls VALUES(?,?,?)", (run, extra + minutes*60, int(not minutes)))
+    return {"pending": True}
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         host = f"127.0.0.1:{self.server.server_port}"
-        if (self.path not in ("/policy", "/routes") or self.headers.get("Host") != host
+        if (self.path not in ("/policy", "/routes", "/control") or self.headers.get("Host") != host
                 or self.headers.get("Origin") != "http://" + host or self.headers.get("X-Board-Action") != "1"
                 or self.headers.get_content_type() != "application/json"):
             self.send_error(403)
@@ -511,6 +537,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise RuntimeError("策略版本已变化，请刷新")
                 routing.save(path, policy, body["routes"])
                 result = routing.routes(path)
+            elif self.path == "/control":
+                with closing(connect(self.server.path)) as db:
+                    result = control(db, body)
             elif self.path == "/policy":
                 if set(body) not in ({"version", "profiles"}, {"version", "rollback"}):
                     raise ValueError("策略字段无效")
