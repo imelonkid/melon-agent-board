@@ -13,7 +13,7 @@
   </div>
   <small class="groupTitle">工作台</small>
   <button class="navitem" v-for="m in menu" :class="{on:screen===m[0]||(screen==='task'&&m[0]==='history')}" @click="go(m[0])">
-    <icon :name="m[2]"></icon>{{m[1]}}<small v-if="m[0]==='history'" class="push counter">{{tasks.length}}</small>
+    <icon :name="m[2]"></icon>{{m[1]}}<small v-if="m[0]==='history'" class="push counter">{{summaries.length}}</small>
   </button>
   <div class="recentBox" v-if="focusTasks.length">
     <button class="recentTitle" @click="showRecent=!showRecent">待跟进 · {{focusTasks.length}}<span class="push">{{showRecent?'⌄':'›'}}</span></button>
@@ -50,7 +50,7 @@
     <div class="line blockTitle"><icon name="pulse"></icon>当前任务 <small>按最近事件排序</small></div>
     <button v-for="a in focusTasks.slice(0,5)" class="workrow" @click="openTask(a.task);tab(true)">
       <span class="tag" :style="{color:a.color}">{{a.state}}</span><b :title="a.task">{{a.title}}</b>
-      <small :title="a.pending.map(r=>r.workTitle+' · '+stateLabel(r)).join('　')">{{a.pending.map(r=>r.workTitle+' · '+stateLabel(r)).join('　')}}</small>
+      <small :title="a.next">{{a.next}}</small>
       <time class="push">{{stamp(a.last).slice(11,19)}}</time> ›
     </button>
   </article>
@@ -86,7 +86,7 @@
 </template>
 <template v-if="screen==='documents'">
   <p v-if="!documents.length" class="waiting">通过 board.py task plan 登记目标和分工后，在此查看交接记录。</p>
-  <article class="taskDoc" v-for="doc in documents" :key="doc.task">
+  <article class="taskDoc" :id="'doc-'+doc.task" v-for="doc in documents" :key="doc.task">
     <div class="line">
       <span class="tag">{{({hybrid:'混合执行',delegate:'委派',direct:'主控直做',blocked:'受阻'})[doc.mode]}}</span>
       <small>{{doc.task}} · v{{doc.revision}}</small>
@@ -173,7 +173,7 @@
   </template>
 </template>
 <template v-if="screen==='analysis'">
-  <article v-if="analysis?.report" class="taskDoc">
+  <article v-if="analysis?.report" class="taskDoc" :id="'doc-'+doc.task">
     <div class="line"><b>本地分析 · 全部已登记任务</b><small class="push">{{analysis.stale?'数据已变化，等待重算':analysis.updated+' UTC'}}</small></div>
     <p>主控直做 {{analysis.report.choices.direct||0}}　委派 {{analysis.report.choices.delegate||0}}　混合 {{analysis.report.choices.hybrid||0}}　受阻 {{analysis.report.choices.blocked||0}}　已结项 {{analysis.report.closed}}</p>
     <template v-if="!analysis.stale">
@@ -261,8 +261,16 @@
   <p class="note">同一任务中，同一模型的多轮得分先取平均，再按不同任务等权计算。缺少模型名的记录不参与排名。模型名来自 CLI 选择。</p>
 </template>
 <article v-if="screen==='home'||screen==='history'" class="history" :class="{recentTable:screen==='home'}">
-<div class="line" v-if="screen==='home'"><icon name="clock"></icon><b>最近已验收</b><button class="push" @click="center()">全部任务　›</button></div>
+<div class="line" v-if="screen==='home'"><icon name="clock"></icon><b>最近已完成</b><button class="push" @click="center()">全部任务　›</button></div>
 <div class="filters" v-else>
+  <div class="segments">
+    <button :class="{selected:grouped}" @click="grouped=true">按项目</button>
+    <button :class="{selected:!grouped}" @click="grouped=false">平铺</button>
+  </div>
+  <select class="failureSelect" aria-label="按任务类型筛选" v-model="category">
+    <option value="">全部类型</option>
+    <option v-for="name in categories">{{name}}</option>
+  </select>
   <div class="filterBar line">
     <button v-if="scope==='待跟进'" class="on" @click="scope='全部'">待跟进 ×</button>
     <button v-for="s in scopes" :class="{on:s.name===scope}" @click="scope=s.name">{{s.name}} <small>{{s.count}}</small></button>
@@ -285,15 +293,25 @@
   </div>
 </div>
 <div class="hscroll">
-<div class="hist head"><span>任务</span><span>启动时间</span><span>类型</span><span>委派模型</span><span>轮次</span><span>分工状态</span><span>跨度</span><span>委派 Token</span><span>返工</span><span>任务分</span></div>
-<button class="hist" v-for="a in shown" @click="openTask(a.task)">
+<div class="hist head"><span>任务</span><span>启动时间</span><span>类型</span><span>委派模型</span><span>轮次</span><span>交付状态</span><span>跨度</span><span>委派 Token</span><span>返工</span><span>任务分</span></div>
+<template v-for="g in taskGroups" :key="g.key">
+<button v-if="g.title" class="projectRow" :aria-expanded="g.open" :disabled="g.forced" @click="toggleProject(g)">
+  <span class="arrow">{{g.open?'▾':'▸'}}</span><b>{{g.title}}</b>
+  <small>{{g.tasks.length}} 个任务　·　{{g.count}} 次委派</small>
+  <small v-if="g.pending" class="pending">{{g.pending}} 项待跟进</small>
+  <small class="push">{{stamp(g.last).slice(0,16)}}</small>
+</button>
+<template v-if="g.open">
+<button class="hist" v-for="a in g.tasks" :key="a.task" @click="openTask(a.task)">
   <b :title="a.task">{{a.title}}</b><time>{{stamp(a.first).slice(0,19)}}</time><span :title="a.report?.category">{{a.report?.category||'待分类'}}</span>
-  <span :title="a.models.join(' / ')">{{a.models[0]}}{{a.models.length>1?' +'+(a.models.length-1):''}}</span><span>{{a.runs.length}}</span>
+  <span :title="a.models.join(' / ')">{{a.models[0]||'—'}}{{a.models.length>1?' +'+(a.models.length-1):''}}</span><span>{{a.runs.length}}</span>
   <span class="tag" :style="{color:a.color}">{{a.state}}</span><time>{{duration(a.elapsed)}}</time>
   <span :title="(a.tokens!=null?exactNum(a.tokens)+' token':'未上报')+' · '+a.covered+'/'+a.runs.length+' 轮上报'+(a.leadTokens!=null?' · GPT 主控 '+exactNum(a.leadTokens)+' token':'')">{{num(a.tokens)}} <small v-if="a.covered<a.runs.length">({{a.covered}}/{{a.runs.length}})</small></span>
   <span>{{a.report?.rework_runs.length??'—'}}</span><b>{{gradedTask(a)?a.report.score:'—'}}</b>
 </button>
-<p v-if="!shown.length">{{screen==='home'?'暂无已验收任务':'没有匹配任务'}}</p>
+</template>
+</template>
+<p v-if="!shown.length">{{screen==='home'?'暂无已完成任务':'没有匹配任务'}}</p>
 </div></article>
 </div></div>
 <template v-else-if="active">
