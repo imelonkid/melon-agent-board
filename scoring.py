@@ -1,4 +1,4 @@
-"""主控结项评估。只接受指定任务的完整轮次集。"""
+"""主控结项评估。交付质量与操作可靠性独立计量。"""
 from collections import defaultdict
 from datetime import datetime
 from statistics import mean
@@ -7,14 +7,63 @@ WEIGHTS = {"quality": 50, "speed": 20, "rework": 15, "economy": 15}
 MIN_TASKS = 3
 
 
+def delivered(run):
+    """A terminal verdict alone cannot establish a delivery."""
+    events = run["events"]
+    return (events[-1]["kind"] in ("accepted", "rejected")
+            and "takeover" not in run
+            and any(e["kind"] == "submitted" for e in events)
+            and not any(e["kind"] in ("unknown", "failed") or e.get("failure")
+                        or e.get("timeout", {}).get("reason") for e in events))
+
+
+def _delivery_scores(runs, scores, repeats):
+    previous = set()
+    grades, rework = {}, []
+    for r in runs:
+        if not delivered(r):
+            continue
+        key = r["run"]
+        if key in scores:
+            grades[key] = scores[key]
+        if r["work"] in previous and key in repeats:
+            rework.append(key)
+        previous.add(r["work"])
+    return grades, rework
+
+
+def _total(parts, scores):
+    if not scores:
+        return None
+    weight = sum(WEIGHTS[k] for k in parts)
+    return round(sum(WEIGHTS[k] * v for k, v in parts.items()) / weight, 1)
+
+
+def filter_reports(runs):
+    """Project existing reports onto current evidence without rewriting stored declarations."""
+    groups = defaultdict(list)
+    for r in runs:
+        groups[r["task"]].append(r)
+    for r in runs:
+        report = r.get("assessment")
+        if not report:
+            continue
+        scores, repeat = _delivery_scores(groups[r["task"]], report["scores"], report["rework_runs"])
+        parts = dict(report["parts"], rework=max(0, 100 - 25 * len(repeat)))
+        r["assessment"] = dict(report, scores=scores, rework_runs=repeat, parts=parts,
+                               score=_total(parts, scores))
+    return runs
+
+
 def assess(runs, report):
     if not runs or not isinstance(report, dict):
         raise ValueError("请提供已有任务的评估对象")
     ids = {r["run"] for r in runs}
     scores = report.get("scores")
-    if not isinstance(scores, dict) or set(scores) != ids:
-        raise ValueError("每个 run 都需独立评分")
-    if any(r["events"][-1]["kind"] not in ("accepted", "rejected", "failed") for r in runs):
+    required = {r["run"] for r in runs if delivered(r)}
+    if not isinstance(scores, dict) or not required <= scores.keys() <= ids:
+        raise ValueError("请为本任务每轮已验收交付独立评分")
+    if any(r["events"][-1]["kind"] not in ("accepted", "rejected", "failed", "unknown") for r in runs):
         raise ValueError("请先完成所有轮次的验收或失败确认")
     for field in ("category", "strategy", "reason"):
         text = report.get(field)
@@ -34,6 +83,8 @@ def assess(runs, report):
         previous.add(run["work"])
     if not set(repeat) <= eligible or len(set(repeat)) != len(repeat):
         raise ValueError("只有同一分工的后续轮次可标为返工，不能重复")
+    # Older clients sent values for every run, including attempts without delivery.
+    scores, repeat = _delivery_scores(runs, scores, repeat)
     parts["rework"] = max(0, 100 - 25 * len(repeat))
     lead = report.get("lead_tokens")
     base = report.get("baseline_tokens")
@@ -49,11 +100,11 @@ def assess(runs, report):
         saved = round(100 * (base - lead - sum(totals)) / base, 1)
         parts["economy"] = min(100, max(0, 50 + saved))
     weight = sum(WEIGHTS[k] for k in parts)
-    score = round(sum(WEIGHTS[k] * v for k, v in parts.items()) / weight, 1)
+    score = _total(parts, scores)
     times = [datetime.fromisoformat(e["at"].replace("Z", "+00:00")) for r in runs for e in r["events"]]
     return dict(category=report["category"], strategy=report["strategy"], reason=report["reason"],
                 lead_tokens=lead, baseline_tokens=base, saved=saved, scores=scores, score=score,
-                parts=parts, coverage=weight, rework_runs=repeat, version=1,
+                parts=parts, coverage=weight, rework_runs=repeat, version=2,
                 seconds=round((max(times) - min(times)).total_seconds(), 2))
 
 
@@ -63,13 +114,17 @@ def rankings(runs):
     buckets = defaultdict(lambda: defaultdict(list))
     for r in runs:
         report = reports.get(r["task"])
-        model = next((e["selected_model"] for e in r["events"] if e.get("selected_model")), None)
-        if report and model:
-            key = (report["category"], "Antigravity", model)
-            buckets[key][r["task"]].append(report["scores"][r["run"]])
+        if not report or r["run"] not in report["scores"] or not delivered(r):
+            continue
+        models = {e["selected_model"] for e in r["events"] if e.get("selected_model")}
+        if len(models) != 1:
+            continue
+        stage = r.get("route", {}).get("stage")
+        key = (report["category"], stage, r.get("engine", "Antigravity"), models.pop())
+        buckets[key][r["task"]].append(report["scores"][r["run"]])
     result = []
-    for (category, agent, model), tasks in buckets.items():
+    for (category, stage, agent, model), tasks in buckets.items():
         score = round(mean(mean(values) for values in tasks.values()), 1)
-        result.append(dict(category=category, agent=agent, model=model, score=score,
+        result.append(dict(category=category, stage=stage, agent=agent, model=model, score=score,
                            samples=len(tasks), eligible=len(tasks) >= MIN_TASKS))
-    return sorted(result, key=lambda x: (x["category"], not x["eligible"], -x["score"], x["model"]))
+    return sorted(result, key=lambda x: (x["category"], x["stage"] or "", not x["eligible"], -x["score"], x["model"]))

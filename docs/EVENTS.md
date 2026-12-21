@@ -2,7 +2,11 @@
 
 ## 责任与接入
 
-宿主选择任务和分工别名，调用 board.py run 包裹受信任的 delegate.py。委派脚本负责权限模式、会话匹配、必读文件、工具完成检查及退出。观察器默认仅消费其逐行 JSON，不解析宿主私有记录。主控收到原始 stdout，在原环境核实材料后按 run ID 显式调用 review。该动作是本机操作者声明，没有独立身份认证。
+宿主用 `task plan` 登记决策后，选择任务和分工别名，调用 `board.py run TASK WORK --cwd DIR --stage STAGE`。看板选择内置执行器。普通任务启动一次执行器，受控编码按作者与审核者分别登记轮次。兼容旧命令时，显式传入脚本路径仍然只转发参数，不会自动写回补丁。委派脚本负责权限模式、会话匹配、必读文件、工具完成检查及退出。观察器默认仅消费其逐行 JSON，不解析宿主私有记录。主控收到原始 stdout，在原环境核实材料后按 run ID 显式调用 review。该动作是本机操作者声明，没有独立身份认证。
+
+## 分工与业务事件
+
+计划、交接、结项及分析报告使用独立表。登记过计划的任务在启动事务内记录 run 与计划版本的关联。拒绝直做、受阻、已关闭及未列入计划的分工。采集库打不开时不启动进程。显式旧脚本仍走原协议。Codex 的 run_routes 保存可核实的请求模型和线程标识，selected_model 缺失时不参与模型排名。
 
 ## 本地记录
 
@@ -21,8 +25,8 @@
 | start | 准备启动子进程 |
 | init / step | 收到 init / step_update。步骤记录不代表工具成功 |
 | submitted | 已初始化，脚本 result 同时为 SUCCESS、exit_code 0、待复核，且进程正常退出 |
-| failed | 进程非零、明确 error 或 result 未通过 |
-| unknown | 启动异常或正常退出但缺失结果 |
+| failed | 启动异常、进程非零、明确 error 或 result 未通过 |
+| unknown | 正常退出但缺失结果 |
 | accepted / rejected | 对 submitted 显式验收，只可写一次。再次执行创建新 run |
 
 可选字段 `selected_model` 仅记录 CLI 向后端提交的模型标签。它随该轮 submitted / failed 事件写入 model_choices 表，以 seq 关联。回放仅在该事件后展示。旧版、缺失或冲突时显示未记录，不使用默认配置补全。服务端实际路由未核实。
@@ -50,7 +54,7 @@ python3 board.py title foldfall-level-02-polish 逆时钟塔优化 gameplay 跳�
 
 ## 委派提示词
 
-`board.py run --save-prompt TASK WORK DELEGATE ...` 会按 run 将交给委派脚本的 UTF-8 标准输入原样保存在本机 run_prompts 表。每次重试独立保存，不含脚本另行拼接的规则。未启用时保留原有标准输入转发方式。留存前请移除敏感内容，正文未经自动脱敏。
+`board.py run --save-prompt TASK WORK --cwd DIR --stage review ...` 会按 run 将交给委派脚本的 UTF-8 标准输入原样保存在本机 run_prompts 表。每次重试独立保存，不含脚本另行拼接的规则。未启用时保留原有标准输入转发方式。留存前请移除敏感内容，正文未经自动脱敏。
 
 本机节点详情展开时通过同源 GET /prompt/RUN_ID 单独读取，需带 X-Board-Prompt: 1 请求头。未留存返回 JSON null。正文不参与评分或诊断，不进入首页数据、/events 或离线快照。同一台机器上的其他进程仍可能读取数据库或本地接口。
 
@@ -66,3 +70,17 @@ python3 board.py title foldfall-level-02-polish 逆时钟塔优化 gameplay 跳�
 - 接管需记录交出与接手的执行实例、工作项和新 run。主控亲自修复可复用主控实例 ID。
 - 退回上游需明确给出失效依赖，单独记录阻塞、重新验证和解除阻塞。回退工作流不触发代码回滚。
 - 自验、独立复核、任务关闭需要单独的来源和事件。不能从文本相似度或成功退出自动推导。
+
+项目归属按 task 保存在 task_projects，显示名按 project 保存在 project_titles。快照与事件查询可附带 project 和 projectTitle。takeovers 以 run 为键记录主控确认交付的时间与原因，输出为 takeover.at 和 takeover.reason。它不追加代理事件，不改变验收率，回放时不提前展示交付说明。
+
+### 单轮时限
+
+新委派脚本在 init、step_update 和 result 附带 timeout。idle_seconds 为无有效进展时限，max_seconds 为本轮硬上限，deadline_seconds 为截至该事件的相对截止秒数（从本轮启动起算，向上取整）。三者相等时为固定时限。超时原因 reason 可为 idle 或 limit。新增 timeout_update 以 step 入库，保留 profile、version、grace_seconds、grace_used、extra_seconds、controllable；人工停止的 reason 为 stopped。看板按事件序号写入 event_timeouts。历史回放只读取游标以前的记录，未上报时不按实际耗时反推。
+
+## 进度与故障
+
+event_diagnostics 按 seq 追加阶段和分类。阶段 starting、reading、tool、waiting、responding 对应已观察到的动作。等待响应不能证明模型正在推理。timeout.mode 区分 fixed 与 dynamic。有效进展可延长静默窗口，宽限最多一次，总上限只能由明确的人工加时提高，人工加时后的总时限不得超过 24 小时。
+
+失败优先以时限控制的 idle、limit、stopped 分类，再使用执行端的白名单错误码。协议、认证、权限、启动、模型不符、缺失证据和执行异常单独统计。审核受阻与写回失败保留 rejected 事件及受阻原因，排除作者质量分。审核者交付了匹配版本和依据的有效否决时，审核轮通过，补丁轮否决且不写回。未知原因不猜测。经核实后可用 `python3 board.py classify RUN_ID protocol --reason "脱敏依据"` 为未知失败追加一次人工分类，旧事件和原因保留，已明确分类不可覆盖。
+
+同一任务、同一计划版本、同一分工在失败或否决后重新启动，且原轮次未接管时，以 retryOf 关联前一轮。并行运行、跨版本或之后才到达的旧轮次结论不建立关联。重试通过保留原失败。

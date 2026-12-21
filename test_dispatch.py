@@ -1,0 +1,158 @@
+"""Exercise the actual board CLI with an isolated installation and no model calls."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import board
+
+
+FAKE = r'''
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+run = os.environ["MELON_BOARD_RUN"]
+db = Path(os.environ["MELON_BOARD_DB"])
+assert Path(os.environ["MELON_BOARD_POLICY"]) == db.with_suffix(".timeouts.db")
+with (db.parent / "calls").open("a") as f:
+    print(json.dumps([run, args]), file=f)
+prompt = sys.stdin.read()
+stage = args[args.index("--stage")+1]
+patch = stage in ("small", "unit", "fix")
+print(json.dumps(dict(event="init", stage=stage, engine="claude" if patch else "agy")))
+if patch:
+    answer = json.dumps(dict(edits=[dict(file="file.txt", old="before", new="after")]))
+elif "--require-read" in args and "change.json" in args:
+    packet = json.loads((Path(args[args.index("--cwd")+1]) / "change.json").read_text())
+    assert packet["after"] == {"file.txt":"after"}
+    answer = json.dumps(dict(decision=os.getenv("VERDICT", "pass"), reason="checked",
+                             revision=prompt.split()[-1]))
+else:
+    answer = prompt
+print(json.dumps(dict(event="result", status="SUCCESS", exit_code=0, outcome="待复核", response=answer)))
+'''
+
+
+class DispatchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home = self.root / "test home"
+        self.script = self.home / "isolated/delegate.py"
+        self.script.parent.mkdir(parents=True)
+        self.script.write_text(FAKE)
+        self.db = self.root / "test.db"
+        self.connection = board.connect(self.db)
+        self.addCleanup(self.connection.close)
+        self.file = self.root / "file.txt"
+        self.file.write_text("before")
+        self.options = ["--cwd", str(self.root), "--edit", self.file.name]
+        self.check = ["--check", sys.executable, "-c",
+                      "from pathlib import Path; assert Path('file.txt').read_text() == 'after'",
+                      "--stage", "test-argument"]
+
+    def cli(self, *args, verdict="pass"):
+        bootstrap = ("from pathlib import Path; import sys,board,routing; "
+                     "routing.SCRIPTS['agy']=Path(sys.argv.pop(1)); sys.exit(board.main())")
+        return subprocess.run([sys.executable, "-c", bootstrap, str(self.script), "--db", str(self.db), *args],
+                              cwd=Path(board.__file__).parent,
+                              env=dict(os.environ, CODEX_HOME=str(self.home), VERDICT=verdict),
+                              input="sample input", text=True, capture_output=True)
+
+    def calls(self):
+        return [json.loads(line) for line in (self.root/"calls").read_text().splitlines()]
+
+    def plan(self, task, work):
+        board.decision.update(self.connection, task, "plan", dict(
+            base=0, choice="delegate", goal="核对范围", reason="需要独立执行",
+            criteria={"check": "通过检查"}, works={work: dict(owner="执行者", criteria=["check"])}))
+
+    def test_decide_before_dispatch(self):
+        for flags in [("--stage", "review", "--cwd", str(self.root)),
+                      ("--stage", "unit", *self.options, *self.check)]:
+            with self.subTest(flags=flags):
+                result = self.cli("run", "task", "work", *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("task plan", result.stderr)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertFalse(board.history(self.connection))
+
+    def test_single_capture_and_no_default_prompt_storage(self):
+        self.plan("task", "review")
+        flags = ["--cwd", str(self.root), "--stage", "review", "--conversation", "t1"]
+        result = self.cli("run", "--project", "demo", "task", "review", *flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = board.history(self.connection)
+        self.assertEqual(self.calls(), [[run["run"], flags]])
+        self.assertEqual(run["project"], "demo")
+        self.assertEqual(run["events"][-1]["kind"], "submitted")
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1])["response"], "sample input")
+        self.assertFalse(self.connection.execute("SELECT 1 FROM run_prompts").fetchall())
+
+    def test_controlled_dispatch_and_legacy_code_share_review_and_test(self):
+        for action, stage in [("run", "unit"), ("code", "small")]:
+            with self.subTest(action=action):
+                self.file.write_text("before")
+                if action == "run":
+                    self.plan(stage, "change")
+                result = self.cli(action, "--project", "demo", stage, "change", "--stage="+stage,
+                                  *self.options, *self.check)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.file.read_text(), "after")
+                author, reviewer = board.history(self.connection)[-2:]
+                self.assertEqual([author["project"], reviewer["project"]], ["demo", "demo"])
+                self.assertEqual(self.calls()[-2][0], author["run"])
+                self.assertEqual(reviewer["events"][-1]["kind"], "accepted")
+                self.assertEqual(author["events"][-1]["kind"], "submitted")
+                board.review(self.connection, author["run"], "accepted")
+        self.assertEqual(len(self.calls()), 4)
+        self.assertFalse(self.connection.execute("SELECT 1 FROM run_prompts").fetchall())
+
+    def test_explicit_legacy_script_remains_draft_only(self):
+        legacy = self.script.rename(self.root / "legacy.py")
+        flags = ["--cwd", str(self.root), "--stage", "small"]
+        result = self.cli("run", "task", "draft", str(legacy), *flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = board.history(self.connection)
+        self.assertEqual(self.calls(), [[run["run"], flags]])
+        self.assertEqual(self.file.read_text(), "before")
+        with self.assertRaisesRegex(ValueError, "独立 agy 审核"):
+            board.review(self.connection, run["run"], "accepted")
+
+    def test_rejected_patch_does_not_write(self):
+        self.plan("task", "change")
+        result = self.cli("run", "task", "change", "--stage", "fix",
+                          *self.options, *self.check, verdict="fail")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.file.read_text(), "before")
+
+    def test_missing_terminal_fails_even_when_child_exits_zero(self):
+        self.plan("task", "change")
+        self.script.write_text("print('{\"event\":\"init\"}')")
+        result = self.cli("run", "task", "change", "--cwd", str(self.root), "--stage", "review")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(board.history(self.connection)[0]["events"][-1]["kind"], "unknown")
+
+    def test_invalid_request_never_starts_a_model(self):
+        for flags in [
+            ["task", "change", "--stage", "small", *self.options],
+            ["--save-prompt", "task", "change", "--stag", "small", *self.options],
+            ["task", "change", "--stage", "review", "--engine", "codex", "--engine", "agy", *self.options],
+            ["--save-prompt", "task", "change", "--stage", "unit", *self.options, *self.check],
+            ["task", "change", "--stage", "review", "--stage", "fix", *self.options, *self.check],
+            ["task", "change", "--stage", "review", *self.options, *self.check],
+        ]:
+            with self.subTest(flags=flags):
+                self.assertNotEqual(self.cli("run", *flags).returncode, 0)
+        self.script.unlink()
+        missing = self.cli("run", "task", "work", "--cwd", str(self.root), "--stage", "review")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("找不到委派脚本", missing.stderr)
+        self.assertFalse((self.root/"calls").exists())
+        self.assertEqual(board.history(self.connection), [])

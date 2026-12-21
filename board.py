@@ -1,8 +1,15 @@
-"""Read-only local observer for antigravity-delegate. Python 3.10+."""
+"""Local dispatch and event capture for Melon Board. Python 3.10+."""
 import argparse
+import routing
+from delegation import decision, diagnostics
+from analytics import worker
+import coding
 import base64
 import json
 import re
+import os
+from contextlib import closing
+from functools import partial
 import sqlite3
 import subprocess
 import sys
@@ -11,23 +18,37 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from scoring import assess, rankings
+from scoring import assess, rankings, filter_reports
 from strategy import SCHEMA as POLICY_SCHEMA, strategy, save_review
 
 DEFAULT = Path(__file__).resolve().parent / "data" / "events.db"
-SCHEMA = """
+SCHEMA = decision.SCHEMA + coding.SCHEMA + """
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY, task TEXT NOT NULL, work TEXT NOT NULL,
   run TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT NOT NULL,
   at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS model_choices (seq INTEGER PRIMARY KEY, label TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS run_engines (run TEXT PRIMARY KEY, engine TEXT);
+CREATE TABLE IF NOT EXISTS run_routes (
+  run TEXT PRIMARY KEY, stage TEXT, requested TEXT, thread TEXT
+);
+CREATE TABLE IF NOT EXISTS run_controls (run TEXT PRIMARY KEY, extra INTEGER, stop INTEGER);
+CREATE TABLE IF NOT EXISTS event_timeouts (seq INTEGER PRIMARY KEY, policy TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage_counts (seq INTEGER PRIMARY KEY, counts TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS event_reasons (seq INTEGER PRIMARY KEY, reason TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS event_diagnostics (
+  seq INTEGER PRIMARY KEY, phase TEXT, code TEXT, origin TEXT, memo TEXT,
+  at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
 CREATE TABLE IF NOT EXISTS run_prompts (run TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assessments (task TEXT PRIMARY KEY, through_seq INTEGER, report TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS task_titles (task TEXT PRIMARY KEY, title TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS work_titles (task TEXT NOT NULL, work TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY (task, work));
+CREATE TABLE IF NOT EXISTS task_projects (task TEXT PRIMARY KEY, project TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS project_titles (project TEXT PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS takeovers (run TEXT PRIMARY KEY, reason TEXT NOT NULL,
+  at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
 CREATE INDEX IF NOT EXISTS run_events ON events(run,seq);
 """
 UI = Path(__file__).resolve().parent / "ui"
@@ -37,7 +58,7 @@ TITLE_HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 def connect(path):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=0.5)
-    db.executescript(SCHEMA + POLICY_SCHEMA)
+    db.executescript(SCHEMA + POLICY_SCHEMA + worker.SCHEMA)
     return db
 
 
@@ -58,36 +79,107 @@ def failure_reason(problems):
     return "，".join(label if n == 1 else f"{label} {n} 次" for label, n in counts.items())
 
 
-def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None):
+def timeout_policy(data):
+    if not isinstance(data, dict):
+        return None
+    values = {k: data.get(k) for k in ("idle_seconds", "deadline_seconds", "max_seconds")}
+    if not all(type(v) is int and 0 < v <= 2**53 - 1 for v in values.values()):
+        return None
+    if not values["idle_seconds"] <= values["deadline_seconds"] <= values["max_seconds"]:
+        return None
+    for key in ("grace_seconds", "extra_seconds", "version"):
+        if type(data.get(key)) is int and 0 <= data[key] <= 2**53 - 1:
+            values[key] = data[key]
+    for key in ("grace_used", "controllable"):
+        if type(data.get(key)) is bool:
+            values[key] = data[key]
+    if data.get("mode") in ("fixed", "dynamic"):
+        values["mode"] = data["mode"]
+    if data.get("profile") in ("review", "implement", "complex", "assets"):
+        values["profile"] = data["profile"]
+    if data.get("reason") in ("idle", "limit", "stopped"):
+        values["reason"] = data["reason"]
+    return values
+
+
+def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None, timeout=None, *,
+           internal=None, project=None, phase=None, failure_code=None, require_plan=False):
     with db:
         event = db.execute("INSERT INTO events(task,work,run,kind,tool) VALUES(?,?,?,?,?)",
                    (*key, kind, tool))
+        if kind == "start":
+            decision.record_run(db, *key, author=internal.get("author") if internal else None,
+                                require_plan=require_plan)
+            if project:
+                db.execute("INSERT OR IGNORE INTO task_projects VALUES(?,?)", (key[0], project))
+        if phase or failure_code:
+            db.execute("INSERT INTO event_diagnostics(seq,phase,code,origin) VALUES(?,?,?,?)",
+                       (event.lastrowid, phase, failure_code, "runtime"))
         if reason:
             db.execute("INSERT INTO event_reasons VALUES(?,?)", (event.lastrowid, reason))
+        if timeout:
+            db.execute("INSERT INTO event_timeouts VALUES(?,?)", (event.lastrowid, json.dumps(timeout)))
         if usage:
             db.execute("INSERT INTO usage_counts VALUES(?,?)", (event.lastrowid, json.dumps(usage)))
         if selected_model:
             db.execute("INSERT INTO model_choices VALUES(?,?)", (event.lastrowid, selected_model))
 
 
-def capture(path, task, work, command, source=None):
+def assign_project(db, task, project, title=None):
+    with db:
+        if not db.execute("SELECT 1 FROM events WHERE task=?", (task,)).fetchone():
+            raise ValueError("任务不存在")
+        db.execute("INSERT OR REPLACE INTO task_projects VALUES(?,?)", (task, project))
+        if title:
+            db.execute("INSERT OR REPLACE INTO project_titles VALUES(?,?)", (project, title))
+
+
+def takeover(db, run, reason):
+    # Delivery is a separate decision. Keep the original run intact.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        latest = db.execute("""SELECT run, kind FROM events WHERE (task,work) =
+            (SELECT task,work FROM events WHERE run=? LIMIT 1) ORDER BY seq DESC LIMIT 1""", (run,)).fetchone()
+        if not latest or latest[0] != run or latest[1] not in ("failed", "rejected"):
+            raise ValueError("仅可接管分工最近一次未完成或验收未通过的委派")
+        if not db.execute("INSERT OR IGNORE INTO takeovers(run,reason) VALUES(?,?)", (run, reason)).rowcount:
+            raise ValueError("已登记接管")
+
+
+def capture(path, task, work, command, source=None, project=None, *, internal=None, legacy=False, require_plan=False):
     run = uuid.uuid4().hex
     key = task, work, run
     db = None
     outcome = None
-    failure = None
+    failure = fault = None
     initialized = False
+    codex = len(command) > 1 and command[1] == str(routing.delegate_script("codex"))
     selected_model = None
     usage = None
+    timeout = None
     try:
         db = connect(path)
-        append(db, key, "start")
+        append(db, key, "start", internal=internal, project=project, require_plan=require_plan)
+        if codex:
+            with db:
+                db.execute("INSERT INTO run_engines VALUES(?,?)", (run, "Codex"))
         print("run_id=" + run, file=sys.stderr)
-    except (OSError, sqlite3.Error) as exc:
-        print("采集未启动", type(exc).__name__, file=sys.stderr)
-        db = None
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if db is not None:
+            db.close()
+        if isinstance(exc, ValueError):
+            raise
+        raise ValueError(f"采集未启动，已取消派发 ({type(exc).__name__})") from exc
 
-    if db is not None and source is not None:
+    if internal is not None:
+        internal["run"] = run
+        if internal["role"] == "author":
+            with db:
+                db.execute("INSERT INTO code_reviews(author) VALUES(?)", (run,))
+        else:
+            with db:
+                db.execute("UPDATE code_reviews SET reviewer=? WHERE author=?", (run,internal["author"]))
+    if internal is None and db is not None and source is not None:
         prompt = source.read()
         source.seek(0)
         try:
@@ -96,21 +188,26 @@ def capture(path, task, work, command, source=None):
         except (UnicodeDecodeError, sqlite3.Error) as exc:
             print("提示词未留存", type(exc).__name__, file=sys.stderr)
 
-    def record(kind, tool="", reason=None):
+    def record(kind, tool="", reason=None, *, phase=None, fault=None):
         nonlocal db
         if db is not None:
             try:
-                append(db, key, kind, tool, selected_model, usage, reason)
+                append(db, key, kind, tool, selected_model, usage, reason, timeout,
+                       phase=phase, failure_code=fault)
             except sqlite3.Error as exc:
                 print("采集中断", type(exc).__name__, file=sys.stderr)
                 db.close()
                 db = None
 
     try:
-        with subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE) as child:
+        env = dict(os.environ, MELON_BOARD_POLICY=str(policy_path(path)))
+        if db is not None:
+            env.update(MELON_BOARD_DB=str(path.resolve()), MELON_BOARD_RUN=run)
+        with subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, env=env) as child:
             for line in child.stdout:
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
+                if internal is None:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
                 try:
                     data = json.loads(line)
                 except (ValueError, UnicodeError):
@@ -119,14 +216,52 @@ def capture(path, task, work, command, source=None):
                 if not isinstance(data, dict):
                     continue
                 event = data.get("event")
+                if outcome is not None or (event == "init" and initialized):
+                    outcome = False
+                    fault = "protocol"
+                    failure = "执行器重复或冲突的终态"
+                    continue
+                phase = data.get("phase") if data.get("phase") in diagnostics.PHASES else None
+                policy = timeout_policy(data.get("timeout"))
+                if policy:
+                    previous, timeout = timeout, policy
+                    if event == "timeout_update":
+                        added = timeout.get("extra_seconds", 0) - (previous or {}).get("extra_seconds", 0)
+                        timeout["update"] = f"人工延时 {added//60} 分钟" if added else "触发一次宽限"
+                if event == "init" or (not initialized and event in ("result", "error")):
+                    if db is not None:
+                        engine = data.get("engine")
+                        with db:
+                            if engine == "claude" and data.get("stage") in routing.PATCHES:
+                                db.execute("INSERT OR IGNORE INTO code_reviews(author) VALUES(?)", (run,))
+                            if engine in ("claude", "codex"):
+                                db.execute("INSERT OR REPLACE INTO run_engines VALUES(?,?)",
+                                           (run, routing.ENGINES[engine]))
+                            # Thread IDs are opaque. Do not persist raw CLI messages or paths.
+                            fields = [data.get(k) for k in ("stage", "requested_model", "thread_id")]
+                            labels = [v if isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", v)
+                                      else None for v in fields]
+                            if any(labels):
+                                db.execute("INSERT OR REPLACE INTO run_routes VALUES(?,?,?,?)", (run, *labels))
                 if event == "init":
                     initialized = True
-                    record("init")
-                elif event == "step_update":
+                    record("init", phase=phase or "waiting")
+                elif event in ("step_update", "timeout_update"):
                     tool = data.get("tool")
-                    record("step", tool if tool in ("read_file", "list_dir", "grep_search") else "")
+                    record("step", tool if tool in ("read_file", "list_dir", "grep_search") else "", phase=phase)
                 elif event == "result":
+                    if internal is not None:
+                        internal["response"] = data.get("response")
                     failure = failure_reason(data.get("problems"))
+                    fault = data.get("failure_code")
+                    if not initialized and not fault:
+                        fault = "protocol"
+                    if timeout and timeout.get("reason") == "stopped":
+                        failure = "人工停止，需核对已执行的操作"
+                    elif timeout and timeout.get("reason"):
+                        failure = ("无有效进展，委派超时" if timeout["reason"] == "idle"
+                                   else "已达到委派总时限") + "，需核对已执行的操作"
+
                     raw = data.get("usage")
                     if isinstance(raw, dict):
                         usage = {k: raw[k] for k in ("input_tokens", "output_tokens", "thinking_tokens",
@@ -135,31 +270,43 @@ def capture(path, task, work, command, source=None):
                     label = data.get("selected_model")
                     if isinstance(label, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,79}", label):
                         selected_model = label
-                    outcome = (initialized and data.get("status") == "SUCCESS"
+                    outcome = (initialized and not fault and not (timeout and timeout.get("reason"))
+                               and not data.get("problems") and data.get("status") == "SUCCESS"
                                and data.get("outcome") == "待复核" and data.get("exit_code") == 0)
                 elif event == "error":
+                    fault = data.get("failure_code")
                     outcome = False
             code = child.wait()
     except OSError:
-        record("unknown")
+        record("failed", fault="launch")
+        if db is not None:
+            db.close()
         raise
     if code or outcome is False:
-        record("failed", reason=failure or (f"委派进程退出码 {code}" if code else "结果未通过委派脚本校验"))
+        fault = diagnostics.failure_code(timeout, fault, failure)
+        if code and outcome is not False and fault == "unknown":
+            fault = "execution"
+        record("failed", fault=fault, reason=failure or (f"委派进程退出码 {code}" if code else "结果未通过委派脚本校验"))
+    elif outcome:
+        record("submitted")
     else:
-        record("submitted" if outcome else "unknown")
+        record("unknown", fault="protocol")
     if db is not None:
         db.close()
-    return code
+    # Explicit legacy scripts preserve their process status, even for non-protocol output.
+    return code if legacy or code else int(outcome is not True or db is None)
 
 
-def review(db, run, decision, reason=None):
+def review(db, run, decision, reason=None, *, failure_code=None):
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT task,work,kind FROM events WHERE run=? ORDER BY seq DESC LIMIT 1",
                          (run,)).fetchone()
         if not row or row[2] != "submitted":
             raise ValueError("仅待复核轮次可以验收")
-        append(db, (row[0], row[1], run), decision, reason=reason)
+        if decision == "accepted":
+            coding.require_pass(db, run)
+        append(db, (row[0], row[1], run), decision, reason=reason, failure_code=failure_code)
 
 
 def explain(db, run, reason):
@@ -172,6 +319,22 @@ def explain(db, run, reason):
             db.execute("INSERT INTO event_reasons VALUES(?,?)", (row[0], reason))
         except sqlite3.IntegrityError as exc:
             raise ValueError("此轮已有原因，不能覆盖") from exc
+
+
+def classify(db, run, code, memo):
+    """Supplement a generic historical failure without rewriting the original evidence."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT seq,kind,policy,code,reason FROM events
+            LEFT JOIN event_timeouts USING(seq) LEFT JOIN event_diagnostics USING(seq)
+            LEFT JOIN event_reasons USING(seq) WHERE run=? ORDER BY seq DESC LIMIT 1""", (run,)).fetchone()
+        if not row or row[1] != "failed" or code not in diagnostics.LABELS or code == "unknown":
+            raise ValueError("仅可为失败轮次补录明确分类")
+        if diagnostics.failure_code(json.loads(row[2]) if row[2] else None, row[3], row[4]) != "unknown":
+            raise ValueError("已有明确分类，不能覆盖")
+        db.execute("""INSERT INTO event_diagnostics(seq,code,origin,memo) VALUES(?,?,'lead',?)
+            ON CONFLICT(seq) DO UPDATE SET code=excluded.code,origin=excluded.origin,
+            memo=excluded.memo,at=excluded.at""", (row[0], code, memo))
 
 
 def clean_title(value):
@@ -201,31 +364,65 @@ def set_title(db, task, task_title, work=None, work_title=None):
 
 def history(db):
     runs = {}
-    for task, work, run, kind, tool, at, model, counts, reason in db.execute(
-            "SELECT task,work,run,kind,tool,at,label,counts,reason FROM events LEFT JOIN model_choices USING(seq) "
-            "LEFT JOIN usage_counts USING(seq) LEFT JOIN event_reasons USING(seq) ORDER BY seq"):
-        runs.setdefault(run, dict(task=task, work=work, run=run, events=[]))
+    previous = {}
+    takeovers = {run: dict(reason=reason, at=at) for run, reason, at in db.execute("SELECT run,reason,at FROM takeovers")}
+    for task, work, run, kind, tool, at, model, counts, reason, policy, revision, phase, code, origin, memo, when in db.execute(
+            """SELECT e.task,e.work,e.run,kind,tool,e.at,label,counts,reason,policy,l.revision,
+                      d.phase,d.code,d.origin,d.memo,d.at FROM events e
+               LEFT JOIN model_choices USING(seq) LEFT JOIN usage_counts USING(seq)
+               LEFT JOIN event_reasons USING(seq) LEFT JOIN event_timeouts USING(seq)
+               LEFT JOIN event_diagnostics d USING(seq) LEFT JOIN task_run_links l ON e.run=l.run ORDER BY seq"""):
+        if run not in runs:
+            runs[run] = dict(task=task, work=work, run=run, events=[])
+            prior, version = previous.get((task, work), (None, None))
+            if (prior and version == revision and prior not in takeovers and kind == "start"
+                    and runs[prior]["events"][-1]["kind"] in ("failed", "rejected")):
+                runs[run]["retryOf"] = prior
+            previous[task, work] = run, revision
         event = dict(kind=kind, tool=tool, at=at)
         if reason:
             event["reason"] = reason
+        if policy:
+            event["timeout"] = json.loads(policy)
+        if phase or kind == "start":
+            event["phase"] = phase or "starting"
+        if kind in ("failed", "unknown") or (kind == "rejected" and code):
+            code = diagnostics.failure_code(event.get("timeout"), code, reason)
+            event["failure"] = dict(code=code, label=diagnostics.LABELS[code], origin=origin or "legacy")
+            if origin == "lead":
+                event["failure"].update(memo=memo, at=when)
         if counts:
             event["usage"] = json.loads(counts)
         if model:
             event["selected_model"] = model
         runs[run]["events"].append(event)
+    for run,engine in db.execute("SELECT run,engine FROM run_engines"):
+        runs[run]["engine"] = engine
+    for run, stage, model, thread in db.execute("SELECT * FROM run_routes"):
+        runs[run]["route"] = dict(stage=stage, requested=model, thread=thread)
+    for author,reviewer,rev,verdict in db.execute("SELECT author,reviewer,rev,verdict FROM code_reviews"):
+        runs[author]["audit"] = dict(reviewer=reviewer,rev=rev,verdict=verdict)
+        if reviewer:
+            runs[reviewer]["reviews"] = author
     reports = dict(db.execute(
         "SELECT a.task, a.report FROM assessments a JOIN events e ON e.task=a.task "
         "GROUP BY a.task HAVING MAX(e.seq)=a.through_seq"))
     task_titles = dict(db.execute("SELECT task, title FROM task_titles"))
     work_titles = {(t, w): title for t, w, title in db.execute("SELECT task, work, title FROM work_titles")}
+    projects = {t: (k, title or k) for t, k, title in db.execute(
+        "SELECT task, project, title FROM task_projects LEFT JOIN project_titles USING(project)")}
     for r in runs.values():
+        if r["task"] in projects:
+            r["project"], r["projectTitle"] = projects[r["task"]]
+        if r["run"] in takeovers:
+            r["takeover"] = takeovers[r["run"]]
         if r["task"] in task_titles:
             r["taskTitle"] = task_titles[r["task"]]
         if (r["task"], r["work"]) in work_titles:
             r["workTitle"] = work_titles[(r["task"], r["work"])]
         if r["task"] in reports:
             r["assessment"] = json.loads(reports.pop(r["task"]))
-    return list(runs.values())
+    return filter_reports(list(runs.values()))
 
 
 def evaluate(db, task, report):
@@ -238,9 +435,21 @@ def evaluate(db, task, report):
     return result
 
 
+def policy_path(path):
+    if path.resolve() == DEFAULT.resolve():
+        return Path.home()/".config/melon-board/timeouts.db"
+    return path.resolve().with_suffix(".timeouts.db")
+
+
+def dashboard(db, runs):
+    documents = [decision.view(db, row["task"]) for row in decision.summary(db)] if db else []
+    return dict(runs=runs, rankings=rankings(runs), strategy=strategy(db, runs),
+                documents=documents, analysis=worker.latest(db) if db else None)
+
+
 def page(runs, live=False, db=None):
     """Embed escaped data last, outside the Vue template."""
-    payload = json.dumps({"live": live, "runs": runs, "rankings": rankings(runs), "strategy": strategy(db, runs)}, ensure_ascii=False).replace("<", "\\u003c")
+    payload = json.dumps(dict(live=live, **dashboard(db, runs)), ensure_ascii=False).replace("<", "\\u003c")
     template = (UI / "canvas.html").read_text(encoding="utf-8")
     icon = "data:image/svg+xml;base64," + base64.b64encode((UI / "favicon.svg").read_bytes()).decode("ascii")
     vendor = UI / "vendor"
@@ -269,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 runs = history(db)
                 if self.path == "/events":
-                    body = json.dumps(dict(runs=runs, rankings=rankings(runs), strategy=strategy(db, runs))).encode()
+                    body = json.dumps(dashboard(db, runs)).encode()
                 else:
                     body, mime = page(runs, live=True, db=db).encode(), "text/html"
         finally:
@@ -297,16 +506,95 @@ def short_reason(value):
     return value.strip()
 
 
+def dispatch(args, parser):
+    from projects import detect_project
+
+    if os.environ.get("MELON_BOARD_CODEX_CHILD") == "1":
+        parser.error("Codex 子会话不能继续委派")
+    # An explicit legacy script keeps its original protocol, including draft-only stages.
+    legacy = args.action == "run" and args.args and not args.args[0].startswith("-")
+    script = Path(args.args.pop(0)) if legacy else routing.delegate_script()
+    capture_run = partial(capture, require_plan=args.action == "run" and not legacy)
+
+    if args.action == "run":
+        # Never interpret flags belonging to the local test command as routing options.
+        probe = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        probe.add_argument("--cwd", type=Path, required=not legacy)
+        if not legacy:
+            probe.add_argument("--engine", action="append", choices=routing.ENGINES, default=[])
+        probe.add_argument("--stage", action="append", default=[])
+        probe.add_argument("--check", nargs=argparse.REMAINDER)
+        options, _ = probe.parse_known_args(args.args)
+        args.cwd = options.cwd
+        if not legacy:
+            if len(options.engine) > 1:
+                parser.error("每轮只能指定一个 --engine")
+            if options.engine:
+                script = routing.delegate_script(options.engine[0])
+                if options.engine == ["codex"] and (args.save_prompt or options.stage != ["review"]):
+                    parser.error("Codex 仅支持显式 review 且不留存输入")
+            if len(options.stage) > 1:
+                parser.error("每轮只能指定一个 --stage")
+            if options.stage and options.stage[0] in routing.PATCHES:
+                if args.save_prompt:
+                    parser.error("受控编码不支持 --save-prompt")
+                patch = argparse.ArgumentParser(prog="board.py run TASK WORK", allow_abbrev=False)
+                coding.add_options(patch)
+                patch.parse_args(args.args, namespace=args)
+                args.action = "code"
+            elif options.check is not None:
+                parser.error("--check 仅适用于 small、unit、fix")
+            elif options.engine != ["codex"]:
+                # Reject abbreviations and unknown options before opt-in prompt capture.
+                from delegation.delegate import make_parser
+                make_parser().parse_args(args.args)
+
+    if not script.is_file():
+        parser.error(f"找不到委派脚本 {script}，请检查安装位置")
+    root = getattr(args, "project_root", None) or args.cwd
+    if not args.project and root:
+        args.project = detect_project(root)
+    if args.action == "code":
+        with closing(connect(args.db)) as db:
+            try:
+                return coding.execute(db, args, capture_run, review)
+            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                parser.error(str(exc))
+
+    command = [sys.executable, str(script), *args.args]
+    if args.save_prompt:
+        with tempfile.TemporaryFile() as source:
+            source.write(sys.stdin.buffer.read())
+            source.seek(0)
+            return capture_run(args.db, args.task, args.work, command, source, args.project, legacy=legacy)
+    return capture_run(args.db, args.task, args.work, command, project=args.project, legacy=legacy)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, default=DEFAULT)
     sub = parser.add_subparsers(dest="action", required=True)
-    run = sub.add_parser("run")
+    analysis = sub.add_parser("analyze", help="查看本地后台分析，过期结果不可用于改派")
+    analysis.add_argument("--refresh", action="store_true", help="同步重算最新本地快照")
+    decision.add_parser(sub)
+    coding.add_parser(sub,alias)
+    run = sub.add_parser("run", help="发起委派，使用内置执行器",
+                         usage="%(prog)s [看板选项] task work --cwd DIR --stage STAGE [委派参数]",
+                         epilog="small、unit、fix 走独立审核，必须指定 --edit FILE 和末尾的 --check COMMAND。"
+                                "只读文本复核可用 --engine codex --model MODEL。")
+    run.add_argument("--project", type=alias)
+    run.add_argument("--project-root", type=Path)
+    group = sub.add_parser("project")
+    group.add_argument("task", type=alias)
+    group.add_argument("project", type=alias)
+    group.add_argument("--title", type=short_reason)
+    delivered = sub.add_parser("takeover")
+    delivered.add_argument("run")
+    delivered.add_argument("reason", type=short_reason)
     run.add_argument("--save-prompt", action="store_true", help="在本机记录本轮标准输入中的委派提示词")
     run.add_argument("task", type=alias)
     run.add_argument("work", type=alias)
-    run.add_argument("delegate", type=Path)
-    run.add_argument("args", nargs=argparse.REMAINDER)
+    run.add_argument("args", nargs=argparse.REMAINDER, help="执行器参数，旧版可在参数前显式指定脚本路径")
     check = sub.add_parser("review")
     check.add_argument("run")
     check.add_argument("decision", choices=["accepted", "rejected"])
@@ -314,6 +602,10 @@ def main():
     note = sub.add_parser("explain")
     note.add_argument("run")
     note.add_argument("reason", type=short_reason)
+    cause = sub.add_parser("classify", help="补录未分类的失败原因，保留原始事件")
+    cause.add_argument("run")
+    cause.add_argument("code", choices=sorted(diagnostics.LABELS.keys() - {"unknown"}))
+    cause.add_argument("--reason", required=True, type=short_reason)
     grade = sub.add_parser("assess")
     grade.add_argument("task", type=alias)
     label = sub.add_parser("title")
@@ -326,19 +618,37 @@ def main():
     sub.add_parser("snapshot")
     sub.add_parser("serve").add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    if args.action == "run":
-        command = [sys.executable, str(args.delegate), *args.args]
-        if args.save_prompt:
-            with tempfile.TemporaryFile() as source:
-                source.write(sys.stdin.buffer.read())
-                source.seek(0)
-                return capture(args.db, args.task, args.work, command, source)
-        return capture(args.db, args.task, args.work, command)
+    if args.action in ("run", "code"):
+        try:
+            return dispatch(args, parser)
+        except ValueError as exc:
+            parser.error(str(exc))
     db = connect(args.db)
     try:
-        if args.action in ("review", "explain"):
+        if args.action == "analyze":
+            if args.refresh:
+                worker.refresh(db, history)
+            print(json.dumps(worker.latest(db), ensure_ascii=False, indent=2))
+        elif args.action == "task":
             try:
-                if args.action == "explain":
+                decision.execute(db, args)
+                if args.task_action == "close":
+                    worker.schedule(args.db)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif args.action in ("project", "takeover"):
+            try:
+                if args.action == "project":
+                    assign_project(db, args.task, args.project, args.title)
+                else:
+                    takeover(db, args.run, args.reason)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif args.action in ("review", "explain", "classify"):
+            try:
+                if args.action == "classify":
+                    classify(db, args.run, args.code, args.reason)
+                elif args.action == "explain":
                     explain(db, args.run, args.reason)
                 else:
                     review(db, args.run, args.decision, args.reason)
@@ -349,6 +659,7 @@ def main():
                 result = evaluate(db, args.task, json.load(sys.stdin))
             except ValueError as exc:
                 parser.error(str(exc))
+            worker.schedule(args.db)
             print(result["score"])
         elif args.action == "title":
             try:

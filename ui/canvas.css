@@ -449,3 +449,33 @@ pre.prompt-text,.prompt-part p{white-space:pre-wrap}
 .prompt-part strong{display:block;color:var(--sub);font-size:12px}
 .prompt-part p{margin:6px 0 0}
 .prompt-part code{display:block;margin-top:5px;padding:4px 6px;border-radius:5px;background:var(--code);font-size:12px;white-space:pre-wrap}
+
+.taskDoc { margin: 0 0 18px; padding: 22px 24px; overflow-wrap: anywhere; }
+.taskDoc h2 { margin: 16px 0 8px; font-size: 19px; }
+.taskDoc section { border-top: 1px solid var(--line); padding: 14px 0; }
+.taskDoc p { margin: 8px 0; line-height: 1.65; color: var(--sub); }
+.taskDoc small { color: var(--sub); line-height: 1.6; }
+.taskDoc details { margin: 12px 0; }
+.taskDoc .line { flex-wrap: wrap; gap: 10px; }
+/* Long executor names and failure labels share the same compact header. */
+.node .tag,.identity .tag{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.node .line>svg,.identity>svg{flex:none}
+.node .line>b,.identity>b{flex:none}
+.node .tag i,.identity .tag i{display:inline-block;margin:0 5px 1px 0}
+.nodeNote{overflow:hidden;text-overflow:ellipsis}
+.failureSelect{border:1px solid var(--line);background:var(--paper)}
+.details .jumpRun{padding:0;color:var(--ink);font-size:12px;font-weight:600}
+.details .jumpRun:hover{text-decoration:underline}
+.reliability{display:grid;grid-template-columns:155px 1fr;gap:12px;padding:12px 0;align-items:center}
+.reliability,.timeoutGroup{border-top:1px solid var(--line);font-size:13px;font-variant-numeric:tabular-nums}
+.reliability .line,.timeoutGroup .line{flex-wrap:wrap;gap:8px 14px}
+.reliability .causeCounts{flex-basis:100%;font-size:12px}
+.reliability span,.timeoutGroup p{color:var(--sub)}
+.reliability b,.timeoutGroup b{color:var(--ink)}
+.timeoutGroup{padding:14px 0}
+.timeoutGroup p{margin:7px 0}
+.timeoutGroup p>*:last-child{margin-left:14px}
+.timeoutGroup button{max-width:100%;display:block;overflow:hidden;text-overflow:ellipsis;padding:3px 6px;background:var(--bg);font-size:12px}
+.reliability .alert,.timeoutGroup .alert,.nodeNote.alert{color:var(--warn)}
+.nodeNote.good{color:var(--ok)}
+@media(max-width:650px){.reliability{grid-template-columns:1fr;gap:6px}.analysisPanel .blockTitle{flex-wrap:wrap}}

@@ -31,6 +31,20 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual(result.returncode, code)
         return result.stderr
 
+    def test_dynamic_timeout_events(self):
+        policy = dict(idle_seconds=300, max_seconds=600, deadline_seconds=300)
+        self.feed([dict(event="init", timeout=dict(policy, secret="private-field")),
+                   dict(event="step_update", timeout=dict(policy, deadline_seconds=420)),
+                   dict(event="result", status="ERROR", timeout=dict(policy, deadline_seconds=420, reason="idle"))], 1)
+        events = board.history(self.db)[0]["events"]
+        self.assertEqual(events[1]["timeout"], policy)
+        self.assertEqual(events[2]["timeout"]["deadline_seconds"], 420)
+        self.assertIn("无有效进展", events[3]["reason"])
+        self.assertNotIn("private-field", board.page(board.history(self.db)))
+        self.assertIsNone(board.timeout_policy(dict(policy, deadline_seconds=601)))
+        self.assertIsNone(board.timeout_policy(dict(policy, idle_seconds=True)))
+        self.assertIsNone(board.timeout_policy(None))
+
     def test_run_reasons(self):
         self.feed([dict(event="result", problems=["步骤失败 read_file"] * 4 + ["缺少读取记录 PRIVATE_MARKER"])], 1)
         self.feed([dict(event="init"), dict(event="result", status="SUCCESS", outcome="待复核", exit_code=0)])
@@ -88,9 +102,19 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual([r["events"][-1]["kind"] for r in board.history(self.db)],
                          ["unknown", "failed"])
 
+    def test_error_and_conflicting_terminals_are_not_reviewable(self):
+        success = dict(event="result", status="SUCCESS", outcome="待复核", exit_code=0)
+        for tail in [[dict(event="error"),success],[success,success],
+                     [dict(success,problems=["rejected"])]]:
+            self.feed([dict(event="init"),*tail])
+            run = board.history(self.db)[-1]
+            self.assertEqual(run["events"][-1]["kind"],"failed")
+            with self.assertRaises(ValueError):
+                board.review(self.db,run["run"],"accepted")
+
     def test_storage_failure(self):
-        err = self.feed([dict(event="init")], 7, self.path.parent)
-        self.assertIn("采集未启动", err)
+        with self.assertRaisesRegex(ValueError, "采集未启动"):
+            board.capture(self.path.parent, "T", "W", ["must-not-launch"])
 
     def test_grouping(self):
         for task in ("T", "U"):
@@ -101,17 +125,13 @@ class ObserverTest(unittest.TestCase):
                          [("T", "A"), ("T", "B"), ("U", "A"), ("U", "B")])
 
     def test_policy_evidence(self):
-        root = self.path.parent
+        from strategy import policy_snapshot
         runs = [dict(task="A")]
-        self.assertEqual(len(board.strategy(self.db, runs, root)["missing"]), 2)
-        skill = root / "SKILL.md"
-        skill.write_text("只读默认用 `plan`。 private-text")
-        (root / "scripts").mkdir()
-        (root / "scripts/delegate.py").write_text('parser.add_argument("--timeout", type=int, default=90)')
+        root = policy_snapshot()
         first = board.strategy(self.db, runs, root)
-        self.assertEqual(first["timeout"], 90)
-        self.assertNotIn("private-text", str(first))
-        self.assertEqual(first["rules"][0]["name"], "只读检查")
+        self.assertEqual(first["idle"]["review"], 300)
+        self.assertIn("review",first["defaults"])
+        self.assertEqual(first["rules"][0]["name"], "只读阶段")
         item = dict(title="T", reason="R", action="S", tasks=["B"])
         report = dict(evidence=first["evidence"], items=[item])
         with self.assertRaises(ValueError):
@@ -122,10 +142,10 @@ class ObserverTest(unittest.TestCase):
         renamed = [dict(task="A", taskTitle="任务标题", workTitle="分工标题")]
         self.assertEqual(board.strategy(self.db, renamed, root)["review"]["items"], [item])
         self.assertTrue(board.strategy(self.db, [], root)["stale"])
-        skill.write_text("新规则")
+        root = dict(root, version="v2", rules=root["rules"][1:])
         updated = board.strategy(self.db, runs, root)
         self.assertEqual(len(updated["history"]), 2)
-        self.assertEqual(updated["history"][0]["removed"], ["只读检查"])
+        self.assertEqual(updated["history"][0]["removed"], ["只读阶段"])
         self.assertIsNone(updated["review"])
         with self.assertRaises(ValueError):
             board.save_review(self.db, runs, report, root)
@@ -136,8 +156,8 @@ class ObserverTest(unittest.TestCase):
         runs = board.history(self.db)
         snapshot = board.page(runs)
         self.assertNotIn(marker, snapshot)
-        self.assertEqual({k:v for k,v in payload(snapshot).items() if k!="strategy"}, {"live": False, "runs": runs, "rankings": []})
-        self.assertEqual({k:v for k,v in payload(board.page(runs, live=True)).items() if k!="strategy"}, {"live": True, "runs": runs, "rankings": []})
+        self.assertEqual({k:v for k,v in payload(snapshot).items() if k!="strategy"}, {"live": False, "runs": runs, "rankings": [], "documents": [], "analysis": None})
+        self.assertEqual({k:v for k,v in payload(board.page(runs, live=True)).items() if k!="strategy"}, {"live": True, "runs": runs, "rankings": [], "documents": [], "analysis": None})
         self.assertNotIn("<script src=", snapshot)
         self.assertIn("vue v3.5.46", snapshot)
         self.assertIn("<title>Melon Board · 委派画布</title>", snapshot)
@@ -194,6 +214,35 @@ class ObserverTest(unittest.TestCase):
     def run_cli(self, *args, input_text=None):
         return subprocess.run([sys.executable, board.__file__, "--db", str(self.path), *args],
                               input=input_text, text=True, capture_output=True)
+
+    def test_auto_project_from_original_root_and_explicit_override(self):
+        original = self.path.parent / "example-app"
+        subprocess.run(["git", "init", "-q", str(original)], check=True)
+        script = self.path.with_suffix(".py")
+        script.write_text("print(" + repr(json.dumps(dict(event="result", status="SUCCESS", exit_code=0))) + ")")
+        for task, project, flags in [("a", "example-app", ["--project-root", str(original)]),
+                                     ("b", "explicit", ["--project", "explicit"]),
+                                     ("c", None, [])]:
+            proc = self.run_cli("run", *flags, task, "work", str(script), "--cwd", str(self.path.parent))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(board.history(self.db)[-1].get("project"), project)
+
+    def test_project_and_takeover_keep_original_outcome(self):
+        board.append(self.db, ("a", "x", "r1"), "failed", reason="超时")
+        self.assertEqual(self.run_cli("project", "a", "sample", "--title", "示例").returncode, 0)
+        self.assertEqual(self.run_cli("takeover", "r1", "已完成").returncode, 0)
+        self.assertNotEqual(self.run_cli("takeover", "r1", "修改").returncode, 0)
+        item = board.history(self.db)[0]
+        self.assertEqual((item["project"], item["projectTitle"]), ("sample", "示例"))
+        self.assertEqual(item["takeover"]["reason"], "已完成")
+        self.assertEqual(item["events"][-1]["reason"], "超时")
+        self.assertEqual(item["events"][-1]["kind"], "failed")
+        board.append(self.db, ("a", "x", "r2"), "rejected")
+        board.append(self.db, ("a", "x", "r3"), "accepted")
+        for run in ("r2", "r3", "missing"):
+            with self.assertRaises(ValueError):
+                board.takeover(self.db, run, "不应接管")
+        self.assertEqual(board.history(self.db)[-1]["project"], "sample")
 
     def test_titles_and_chinese_alias(self):
         board.append(self.db, ("t1", "w1", "r1"), "start")
