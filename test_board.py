@@ -31,6 +31,20 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual(result.returncode, code)
         return result.stderr
 
+    def test_dynamic_timeout_events(self):
+        policy = dict(idle_seconds=300, max_seconds=600, deadline_seconds=300)
+        self.feed([dict(event="init", timeout=dict(policy, secret="private-field")),
+                   dict(event="step_update", timeout=dict(policy, deadline_seconds=420)),
+                   dict(event="result", status="ERROR", timeout=dict(policy, deadline_seconds=420, reason="idle"))], 1)
+        events = board.history(self.db)[0]["events"]
+        self.assertEqual(events[1]["timeout"], policy)
+        self.assertEqual(events[2]["timeout"]["deadline_seconds"], 420)
+        self.assertIn("无有效进展", events[3]["reason"])
+        self.assertNotIn("private-field", board.page(board.history(self.db)))
+        self.assertIsNone(board.timeout_policy(dict(policy, deadline_seconds=601)))
+        self.assertIsNone(board.timeout_policy(dict(policy, idle_seconds=True)))
+        self.assertIsNone(board.timeout_policy(None))
+
     def test_run_reasons(self):
         self.feed([dict(event="result", problems=["步骤失败 read_file"] * 4 + ["缺少读取记录 PRIVATE_MARKER"])], 1)
         self.feed([dict(event="init"), dict(event="result", status="SUCCESS", outcome="待复核", exit_code=0)])
@@ -194,6 +208,35 @@ class ObserverTest(unittest.TestCase):
     def run_cli(self, *args, input_text=None):
         return subprocess.run([sys.executable, board.__file__, "--db", str(self.path), *args],
                               input=input_text, text=True, capture_output=True)
+
+    def test_auto_project_from_original_root_and_explicit_override(self):
+        original = self.path.parent / "example-app"
+        subprocess.run(["git", "init", "-q", str(original)], check=True)
+        script = self.path.with_suffix(".py")
+        script.write_text("print(" + repr(json.dumps(dict(event="result", status="SUCCESS", exit_code=0))) + ")")
+        for task, project, flags in [("a", "example-app", ["--project-root", str(original)]),
+                                     ("b", "explicit", ["--project", "explicit"]),
+                                     ("c", None, [])]:
+            proc = self.run_cli("run", *flags, task, "work", str(script), "--cwd", str(self.path.parent))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(board.history(self.db)[-1].get("project"), project)
+
+    def test_project_and_takeover_keep_original_outcome(self):
+        board.append(self.db, ("a", "x", "r1"), "failed", reason="超时")
+        self.assertEqual(self.run_cli("project", "a", "sample", "--title", "示例").returncode, 0)
+        self.assertEqual(self.run_cli("takeover", "r1", "已完成").returncode, 0)
+        self.assertNotEqual(self.run_cli("takeover", "r1", "修改").returncode, 0)
+        item = board.history(self.db)[0]
+        self.assertEqual((item["project"], item["projectTitle"]), ("sample", "示例"))
+        self.assertEqual(item["takeover"]["reason"], "已完成")
+        self.assertEqual(item["events"][-1]["reason"], "超时")
+        self.assertEqual(item["events"][-1]["kind"], "failed")
+        board.append(self.db, ("a", "x", "r2"), "rejected")
+        board.append(self.db, ("a", "x", "r3"), "accepted")
+        for run in ("r2", "r3", "missing"):
+            with self.assertRaises(ValueError):
+                board.takeover(self.db, run, "不应接管")
+        self.assertEqual(board.history(self.db)[-1]["project"], "sample")
 
     def test_titles_and_chinese_alias(self):
         board.append(self.db, ("t1", "w1", "r1"), "start")

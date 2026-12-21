@@ -65,7 +65,7 @@ def rankings(runs):
         report = reports.get(r["task"])
         model = next((e["selected_model"] for e in r["events"] if e.get("selected_model")), None)
         if report and model:
-            key = (report["category"], "Antigravity", model)
+            key = (report["category"], r.get("engine","Antigravity"), model)
             buckets[key][r["task"]].append(report["scores"][r["run"]])
     result = []
     for (category, agent, model), tasks in buckets.items():

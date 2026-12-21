@@ -1,9 +1,8 @@
 """Local, read-only Skill inspection and evidence-bound lead reviews."""
 import hashlib
 import json
-import os
 import re
-from pathlib import Path
+from routing import skill_root
 
 from scoring import MIN_TASKS
 
@@ -33,8 +32,7 @@ def digest(data):
 
 
 def inspect_skill(folder=None):
-    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
-    root = folder or home / "skills/antigravity-delegate"
+    root = folder or skill_root()
     sources = {}
     for file in ("SKILL.md", "scripts/delegate.py"):
         try:

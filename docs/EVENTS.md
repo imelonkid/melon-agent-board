@@ -2,7 +2,7 @@
 
 ## 责任与接入
 
-宿主选择任务和分工别名，调用 board.py run 包裹受信任的 delegate.py。委派脚本负责权限模式、会话匹配、必读文件、工具完成检查及退出。观察器默认仅消费其逐行 JSON，不解析宿主私有记录。主控收到原始 stdout，在原环境核实材料后按 run ID 显式调用 review。该动作是本机操作者声明，没有独立身份认证。
+宿主选择任务和分工别名，调用 `board.py run TASK WORK --cwd DIR --stage STAGE`。看板自动定位已安装的 delegate.py。普通任务启动一次执行器，受控编码按作者与审核者分别登记轮次。兼容旧命令时，显式传入脚本路径仍然只转发参数，不会自动写回补丁。委派脚本负责权限模式、会话匹配、必读文件、工具完成检查及退出。观察器默认仅消费其逐行 JSON，不解析宿主私有记录。主控收到原始 stdout，在原环境核实材料后按 run ID 显式调用 review。该动作是本机操作者声明，没有独立身份认证。
 
 ## 本地记录
 
@@ -50,7 +50,7 @@ python3 board.py title foldfall-level-02-polish 逆时钟塔优化 gameplay 跳�
 
 ## 委派提示词
 
-`board.py run --save-prompt TASK WORK DELEGATE ...` 会按 run 将交给委派脚本的 UTF-8 标准输入原样保存在本机 run_prompts 表。每次重试独立保存，不含脚本另行拼接的规则。未启用时保留原有标准输入转发方式。留存前请移除敏感内容，正文未经自动脱敏。
+`board.py run --save-prompt TASK WORK --cwd DIR --stage review ...` 会按 run 将交给委派脚本的 UTF-8 标准输入原样保存在本机 run_prompts 表。每次重试独立保存，不含脚本另行拼接的规则。未启用时保留原有标准输入转发方式。留存前请移除敏感内容，正文未经自动脱敏。
 
 本机节点详情展开时通过同源 GET /prompt/RUN_ID 单独读取，需带 X-Board-Prompt: 1 请求头。未留存返回 JSON null。正文不参与评分或诊断，不进入首页数据、/events 或离线快照。同一台机器上的其他进程仍可能读取数据库或本地接口。
 
@@ -66,3 +66,9 @@ python3 board.py title foldfall-level-02-polish 逆时钟塔优化 gameplay 跳�
 - 接管需记录交出与接手的执行实例、工作项和新 run。主控亲自修复可复用主控实例 ID。
 - 退回上游需明确给出失效依赖，单独记录阻塞、重新验证和解除阻塞。回退工作流不触发代码回滚。
 - 自验、独立复核、任务关闭需要单独的来源和事件。不能从文本相似度或成功退出自动推导。
+
+项目归属按 task 保存在 task_projects，显示名按 project 保存在 project_titles。快照与事件查询可附带 project 和 projectTitle。takeovers 以 run 为键记录主控确认交付的时间与原因，输出为 takeover.at 和 takeover.reason。它不追加代理事件，不改变验收率，回放时不提前展示交付说明。
+
+### 单轮时限
+
+新委派脚本在 init、step_update 和 result 附带 timeout。idle_seconds 为无有效进展时限，max_seconds 为本轮硬上限，deadline_seconds 为截至该事件的相对截止秒数（从本轮启动起算，向上取整）。三者相等时为固定时限。超时原因 reason 可为 idle 或 limit。新增 timeout_update 以 step 入库，保留 profile、version、grace_seconds、grace_used、extra_seconds、controllable；人工停止的 reason 为 stopped。看板按事件序号写入 event_timeouts。历史回放只读取游标以前的记录，未上报时不按实际耗时反推。

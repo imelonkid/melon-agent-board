@@ -6,6 +6,20 @@
 
 首页展示近期指标和按任务类型计算的模型建议。历史任务可进入执行概况与执行详情。概况按轮列出 token 与评分，详情包含画布和分层时间轴。主控结项时按[评分说明](docs/SCORING.md)提交评估，使用 `python3 board.py recommend` 查看建议。需要支持 usage 的委派脚本才能采集新轮次的用量。
 
+## 在 Codex 中发现看板
+
+先把本仓库保留在可信的长期目录，安装 [antigravity-delegate](https://github.com/imelonkid/melon-skills/tree/main/skills/antigravity-delegate)。在看板仓库根目录将技能链接到 Codex，保留现有安装。
+
+```sh
+skills="${CODEX_HOME:-$HOME/.codex}/skills"
+mkdir -p "$skills"
+if [ ! -e "$skills/melon-board" ] && [ ! -L "$skills/melon-board" ]; then
+  ln -s "$(pwd -P)/skills/melon-board" "$skills/melon-board"
+fi
+```
+
+新会话可用 `$melon-board`，也可以直接说“使用 Melon Board 委派实现”。技能沿软链接找到本仓库内的 `board.py`，请保留完整仓库。仅查看进度不会发起新任务。
+
 ## 本地试用
 
 Python 3.10+，仅使用标准库。在仓库根目录执行以下命令打开只读预览。访问终端打印的本机 URL，按 Ctrl+C 停止。
@@ -16,15 +30,17 @@ python3 board.py serve
 
 画布按任务显示 Codex 和各个分工。点节点查看轮次和事件，点事件跳到对应时刻。执行耗时从启动计到提交或失败，等待验收单独显示在时间轴上。回放按本机入库时间推进，点击「回到最新」恢复跟随。对尚未结束的运行，耗时计算到当前回放位置或最近一次任务事件，无法判断进程是否仍存活。
 
-另开终端。真实运行需要已配置的 agy 和 [antigravity-delegate](https://github.com/imelonkid/melon-skills/tree/main/skills/antigravity-delegate)。将 DELEGATE 指向可信安装的 scripts/delegate.py。此命令会向 AGY 发出真实只读任务，请仅在授权范围内运行。
+另开终端。真实运行需要已配置的 agy 和 [antigravity-delegate](https://github.com/imelonkid/melon-skills/tree/main/skills/antigravity-delegate)。委派统一使用 `board.py run`，无需先启动网页。脚本从 `CODEX_HOME`（默认 `~/.codex`）下的 `skills/antigravity-delegate/scripts/delegate.py` 启动执行器。此命令会向 AGY 发出真实只读任务，请仅在授权范围内运行。
 
 ```sh
-python3 board.py run --save-prompt demo-01 docs "${DELEGATE:?请先指定委派脚本}" --cwd . --require-read README.md <<'TASK'
+python3 board.py run demo-01 docs --cwd . --stage review --require-read README.md <<'TASK'
 只用 read_file 阅读 README.md，概括项目阶段。禁止命令、修改和转派。
 TASK
 ```
 
-加上 `--save-prompt` 后，可在本机节点详情展开「委派提示词」，查看这一轮交给脚本的任务原文。正文以明文保存在本机数据库，不进快照。仅用于可留存的内容，敏感任务请移除该参数。
+`run` 后先写看板选项，再写任务和分工别名，最后是执行参数。隔离工作区用 `run --project-root 原项目目录` 指定项目归属。普通阶段按原样转交执行器。`small`、`unit`、`fix` 必须显式授权文件并在最后传入本机测试命令，详见[受控编码](docs/MODELS.md)。旧的 `code` 命令及显式传入脚本路径的 `run` 保持原语义，仅供兼容。不要重复启动执行器。
+
+普通委派在任务别名前加上 `--save-prompt` 后，可在本机节点详情展开「委派提示词」，查看这一轮交给脚本的任务原文。正文以明文保存在本机数据库，不进快照。仅用于可留存的内容，敏感任务请移除该参数。
 
 核对输出后，将 RUN_ID 设为 stderr 中给出的 run_id，按实际结论使用 accepted 或 rejected。
 
