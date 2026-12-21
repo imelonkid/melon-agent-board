@@ -77,10 +77,10 @@ def _build_policy_dict(
     }
 
 
-def load_policy(path: str | PathLike[str]) -> dict[str, Any]:
-    db_path = Path(path)
-    if not db_path.exists():
+def load_policy(path: str | PathLike[str] | None) -> dict[str, Any]:
+    if path is None or not Path(path).exists():
         return _build_policy_dict([])
+    db_path = Path(path)
 
     with closing(sqlite3.connect(str(db_path), timeout=3.0)) as conn:
         try:

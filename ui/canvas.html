@@ -13,14 +13,14 @@
   </div>
   <small class="groupTitle">工作台</small>
   <button class="navitem" v-for="m in menu" :class="{on:screen===m[0]||(screen==='task'&&m[0]==='history')}" @click="go(m[0])">
-    <icon :name="m[2]"></icon>{{m[1]}}<small v-if="m[0]==='history'" class="push counter">{{tasks.length}}</small>
+    <icon :name="m[2]"></icon>{{m[1]}}<small v-if="m[0]==='history'" class="push counter">{{summaries.length}}</small>
   </button>
   <div class="recentBox" v-if="focusTasks.length">
     <button class="recentTitle" @click="showRecent=!showRecent">待跟进 · {{focusTasks.length}}<span class="push">{{showRecent?'⌄':'›'}}</span></button>
     <template v-if="showRecent"><button v-for="a in focusTasks.slice(0,6)" @click="openTask(a.task);tab(true)"><i :style="{color:a.color}"></i><span>{{a.title}}</span><time class="push">{{a.state}}</time></button></template>
   </div>
   <div class="rail-foot">
-    <div class="line local"><span class="mark"><brand :root="true"></brand></span><div><b>Codex</b><small>主控 · 本地委派</small></div><span class="push pill">{{live?'本机':'离线'}}</span></div>
+    <div class="line local"><span class="mark"><icon name="terminal"></icon></span><div><b>Codex</b><small>主控 · 本地委派</small></div><span class="push pill">{{live?'本机':'离线'}}</span></div>
     <div class="segments themes"><button v-for="(v,k) in ['Light','Dark','System']" @click="setTheme(v)" :class="{selected:theme===v}"><icon :name="['sun','moon','monitor'][k]"></icon>{{v}}</button></div>
   </div>
 </div>
@@ -50,7 +50,7 @@
     <div class="line blockTitle"><icon name="pulse"></icon>当前任务 <small>按最近事件排序</small></div>
     <button v-for="a in focusTasks.slice(0,5)" class="workrow" @click="openTask(a.task);tab(true)">
       <span class="tag" :style="{color:a.color}">{{a.state}}</span><b :title="a.task">{{a.title}}</b>
-      <small :title="a.pending.map(r=>r.workTitle+' · '+stateLabel(r)).join('　')">{{a.pending.map(r=>r.workTitle+' · '+stateLabel(r)).join('　')}}</small>
+      <small :title="a.next">{{a.next}}</small>
       <time class="push">{{stamp(a.last).slice(11,19)}}</time> ›
     </button>
   </article>
@@ -79,39 +79,67 @@
     <article class="decision">
       <div class="line blockTitle"><icon name="tree"></icon>当前代理策略<button class="push" @click="go('policy')">查看依据　›</button></div>
       <div class="line pitch"><b>委派规则</b><span class="push tag quiet">{{strategy.rules.length}} 条已识别</span></div>
-      <p class="note">{{strategy.missing.length?'规则来源不完整，请检查本机 Skill。':strategy.models?'常规编码 · '+strategy.models.routes.implement:'未读取到阶段模型。'}}</p>
-      <button class="insight" @click="go('policy');optFilter='all';policyTab=1"><icon name="spark"></icon>{{reviewItems[0]?.title||'查看策略优化'}}　›</button>
+      <p class="note">内置阶段策略 · 具体执行以轮次证据为准</p>
+      <button class="insight" @click="go('policy');policyTab=1"><icon name="spark"></icon>{{reviewItems[0]?.title||'查看诊断数据'}}　›</button>
     </article>
   </div>
 </template>
+<template v-if="screen==='documents'">
+  <p v-if="!documents.length" class="waiting">通过 board.py task plan 登记目标和分工后，在此查看交接记录。</p>
+  <article class="taskDoc" :id="'doc-'+doc.task" v-for="doc in documents" :key="doc.task">
+    <div class="line">
+      <span class="tag">{{({hybrid:'混合执行',delegate:'委派',direct:'主控直做',blocked:'受阻'})[doc.mode]}}</span>
+      <small>{{doc.task}} · v{{doc.revision}}</small>
+      <span class="push">{{doc.closed?'已结项':'未结项'}}</span>
+    </div>
+    <h2>{{doc.plan.goal}}</h2>
+    <p>{{doc.plan.reason}}</p>
+    <details class="sources">
+      <summary>决策历史与验收项 · {{doc.decisions.length}} 版</summary>
+      <div v-for="d in doc.decisions">
+        <b>v{{d.version}} · {{d.reason}}</b>　<small>{{d.at}} UTC</small>
+        <p v-if="d.constraints">{{d.constraints}}</p>
+        <p v-for="(text,id) in d.criteria">{{id}} · {{text}}</p>
+      </div>
+    </details>
+    <section v-for="(work,id) in doc.plan.works" :key="id">
+      <b>{{id}} <small>　{{work.owner}}{{work.model?' · '+work.model:''}}</small></b>
+      <p v-if="!doc.handoffs.some(h=>h.work===id&&!h.stale)" class="muted">等待当前版本交接</p>
+      <div v-for="h in doc.handoffs.filter(h=>h.work===id)">
+        <p><span v-if="h.stale" class="tag">已过期</span> {{h.summary}}</p>
+        <small>{{({historical:'历史记录',native:'原生代理',lead:'主控',board:'看板'})[h.source]}} · v{{h.version}} · {{h.evidence}}</small>
+        <p v-if="h.next">下一步　{{h.next}}</p>
+      </div>
+    </section>
+    <p v-if="doc.closed"><b>主控结项　</b>{{doc.closure.summary}} · {{doc.closure.evidence}}</p>
+    <button v-if="tasks.includes(doc.task)" class="box" @click="openTask(doc.task)">查看实际执行路径　›</button>
+  </article>
+</template>
 <template v-if="screen==='policy'">
   <div class="line policyNav">
-    <div class="segments" role="group" aria-label="策略分类">
-      <button v-for="item in policyTabs" :key="item.id" :class="{selected:policyTab===item.id}" :aria-pressed="policyTab===item.id" @click="policyTab=item.id">
-        {{item.label}} <small v-if="item.id===1&&reviewItems.length">{{reviewItems.length}}</small>
-      </button>
-    </div>
-    <small class="push">antigravity-delegate · {{strategy.version.slice(0,8)}}</small>
+    <div class="segments"><button v-for="(label,i) in ['当前策略','AI 诊断','变更记录','超时设置']" :class="{selected:policyTab===i}" @click="policyTab=i">{{label}} <small v-if="i===1&&(reviewItems.length||drafts.length)">{{reviewItems.length+drafts.length}}</small></button></div>
+    <small class="push">melon-board · {{strategy.version.slice(0,8)}}</small>
   </div>
-  <section v-show="policyTab===3">
-    <div class="line blockTitle"><icon name="clock"></icon>动态超时<small class="push">本机全局 · 新委派生效</small></div>
-    <article v-if="strategy.timeouts"><policy-editor ref="timeoutEditor" :policy="strategy.timeouts" :live="live && !offline" @saved="strategy.timeouts=$event"></policy-editor></article>
-    <p v-else class="waiting">当前看板未读取到超时策略。</p>
-  </section>
-  <section v-show="policyTab===0">
+  <article v-show="policyTab===3" v-if="strategy.timeouts">
+    <policy-editor ref="timeoutEditor" :policy="strategy.timeouts" :live="live && !offline" @saved="strategy.timeouts=$event"></policy-editor>
+  </article>
+  <article v-show="policyTab===0" v-if="strategy.models">
+    <model-editor ref="modelEditor" :policy="strategy.models" :live="live && !offline" @saved="strategy.models=$event"></model-editor>
+  </article>
+  <template v-if="policyTab===0">
     <p class="waiting" v-if="strategy.missing.length">无法读取 {{strategy.missing.join('、')}}，仅展示可核实的条目。</p>
-    <div class="line blockTitle"><icon name="tree"></icon>分工与模型选择<small class="push">新委派生效 · 显式指定优先</small></div>
+    <div class="line blockTitle"><icon name="tree"></icon>分工与模型选择<small class="push">生效规则</small></div>
     <article class="routing">
-      <template v-if="strategy.models">
-        <p class="note">GPT 负责产品、原型和验收，主控偏好需在宿主选择。Gemini 负责架构与实现。小型编码、单测与局部修复由 Claude Code 使用旗舰模型生成补丁，必须通过独立 Gemini 审核和本机测试。</p>
-        <model-editor ref="modelEditor" :policy="strategy.models" :live="live && !offline" @saved="strategy.models=$event"></model-editor>
-        <p class="note">服务运行时每 6 小时刷新目录。AI 推荐按需调用千问，仅发送模型选项、分工和匿名汇总评分。建议需确认保存才会生效。</p>
-      </template>
-      <p v-else>当前技能未提供完整阶段模型，暂不可编辑。</p>
+      <div class="routeIntro">
+        <div><small>任务复杂度</small><b>简单 / 复杂</b><p>主控按能力、风险与交接成本分工</p></div>
+        <div><small>执行模型</small><b>按阶段配置</b><p>审核 {{strategy.models.routes.review}}</p></div>
+        <div><small>异常与接管</small><b>只读静默 {{strategy.timeouts.profiles.review.idle}} 分钟</b><p>停止后核对现场再决定是否接管</p></div>
+      </div>
+      <div class="ruleStrip"><span v-for="r in strategy.rules"><b>{{r.name}}</b>{{r.summary}}</span></div>
       <details class="sources">
-        <summary>查看委派规则原文 · {{strategy.rules.length}} 条</summary>
-        <div v-for="r in strategy.rules"><b>{{r.name}} · {{r.summary}}</b><small>SKILL.md L{{r.line}}</small><p>{{r.quote}}</p></div>
-        <p class="note">仅列出匹配到的规则。模型参数来自 scripts/delegate.py，单轮时限以节点记录为准。未识别的内容请核对源文件。</p>
+        <summary>查看内置策略 · {{strategy.rules.length}} 条</summary>
+        <div v-for="r in strategy.rules"><b>{{r.name}} · {{r.summary}}</b><p>{{r.quote}}</p></div>
+        <p class="note">计划限定执行端或模型时，冲突将阻止派发。最终选择见执行记录。</p>
       </details>
     </article>
     <div class="line blockTitle"><icon name="layers"></icon>实际分工<small class="push">最近 {{recent.slice(0,5).length}} 项 · 点击查看任务</small></div>
@@ -124,247 +152,162 @@
         </button>
       </div><p v-else>尚无委派记录</p>
     </article>
-    <div class="line blockTitle"><icon name="spark"></icon>优化建议摘要<button class="push" @click="policyTab=1">查看优化　›</button></div>
-    <article class="rule"><button class="insight" v-for="(item,i) in reviewItems" @click="optFilter=item.kind;policyTab=1"><span class="mark"></span>{{item.title}}<small class="push">{{item.tasks.length?item.tasks.length+" 个任务":"样本说明"}}　›</small></button><p v-if="!reviewItems.length">{{reviewStatus}}</p></article>
-  </section>
-  <template v-if="policyTab===1">
-    <div class="op-root">
-      <div class="op-head">
-        <div class="op-head-main">
-          <div class="op-title"><icon name="pulse"></icon><span>诊断与优化</span><small>本地分析 · 不消耗额度</small></div>
-          <p class="op-remind" v-if="opt&&opt.added>=5">已积累 {{opt.added}} 个{{opt.reports.some(r=>r.count)?'新增':''}}已评分任务，建议{{opt.reports.some(r=>r.count)?'重新':''}}诊断</p>
-          <p class="op-sub" v-else>按优先级查看建议，调整策略前需确认</p>
-        </div>
-        <div class="op-head-side" v-if="opt">
-          <div class="op-head-act">
-            <button type="button" class="pe-btn pe-btn-primary op-ai-btn" :disabled="!live||offline||!!optBusy||!opt.available||!opt.stats.scored" @click="optPost('diagnose')"><icon name="spark"></icon>{{optBusy==='diagnose'?'分析中…':latestAI?'重新诊断':'AI 深度诊断'}}</button>
-          </div>
-          <div class="op-head-meta">
-            <p class="op-note">使用千问订阅 · 仅发送匿名汇总及必要的策略选项</p>
-            <p class="op-warn-note" v-if="!live||offline">当前只读，请连接实时看板。</p>
-            <p class="op-warn-note" v-else-if="!opt.available">尚未读取到千问文本模型，请检查本机映射。</p>
-            <p class="op-warn-note" v-else-if="!opt.stats.scored">完成首个任务评分后可诊断。</p>
-            <p class="op-status" role="status" v-if="optMessage">{{optMessage}}</p>
-          </div>
-        </div>
-      </div>
-
-      <section class="op-stats" aria-label="诊断依据">
-        <div class="op-stat" v-for="(v, si) in evidenceStats" :key="v[0]||si" :class="{'op-stat-zero': +v[1]===0}">
-          <span class="op-stat-label">{{v[0]}}</span>
-          <div class="op-stat-val">
-            <strong class="op-stat-num">{{v[1]}}</strong><span class="op-stat-den"> / {{v[2]}}</span>
-            <span class="op-stat-tag" v-if="+v[1]===0 && +v[2]>0">{{si===0?'未评分':'未采集'}}</span>
-          </div>
-        </div>
-      </section>
-
-      <details class="op-ai-res" v-if="opt && latestAI">
-        <summary class="op-ai-sum">
-          <span class="op-ai-title"><icon name="spark"></icon><span>AI 深度诊断结论</span></span>
-          <span class="op-ai-meta">{{latestAI.at}} UTC · {{latestAI.count}} 个已评分任务</span>
-          <span class="op-chev" aria-hidden="true">›</span>
-        </summary>
-        <div class="op-ai-body">
-          <p class="op-ai-text">{{latestAI.reason}}</p>
-        </div>
-      </details>
-
-      <section class="op-board" aria-label="优化建议">
-        <div class="op-board-head">
-          <div class="op-tabs" role="group" aria-label="建议分类">
-            <button type="button" class="op-tab" v-for="f in optFilters" :key="f.id"  :aria-pressed="optFilter===f.id" :class="{'op-tab-on': optFilter===f.id}" @click="optFilter=f.id">
-              <span>{{f.label}}</span><span class="op-tab-num">{{f.count}}</span>
-            </button>
-          </div>
-          <span class="op-board-order">展开查看任务依据</span>
-        </div>
-
-        <div class="op-empty" v-if="!reviewItems.length">{{reviewStatus}}</div>
-        <div class="op-empty" v-else-if="!visibleItems.length && !(optFilter==='all' && dataCount)">当前分类暂无建议。</div>
-
-        <div class="op-list" v-if="visibleItems.length">
-          <div class="op-item" v-for="(item, i) in visibleItems" :key="(item.kind||'')+'-'+item.title+'-'+i" :class="['op-kind-'+(item.kind||'process'), 'op-tone-'+(item.tone||'faint')]">
-            <div class="op-item-top">
-              <span class="op-dot" :class="'op-dot-'+(item.tone||'faint')" aria-hidden="true"></span>
-              <strong class="op-item-title">{{item.title}}</strong>
-              <span class="op-metric" :class="'op-metric-'+(item.tone||'faint')" v-if="item.metric">{{item.metric}}</span>
-            </div>
-            <p class="op-action">{{item.action}}</p>
-            <div class="op-change" v-if="item.change">
-              <div class="op-change-info">
-                <span class="op-change-tag">待确认</span>
-
-                <span class="op-change-val">{{changeText(item.change)}}</span>
-                <span class="op-change-note">只影响新委派</span>
-              </div>
-              <div class="op-change-acts">
-                <button type="button" class="op-btn" @click="policyTab=item.change.stage?0:3">手动调整</button>
-                <button type="button" class="op-btn op-btn-apply" :disabled="!live||offline||!!optBusy" @click="optPost('apply',item.change)">确认应用</button>
-              </div>
-            </div>
-            <details class="op-more" v-if="item.reason || (item.tasks && item.tasks.length)">
-              <summary class="op-more-sum">
-                <span class="op-chev op-chev-sm" aria-hidden="true">›</span>
-                <span>{{item.reason && item.tasks && item.tasks.length ? '任务依据（'+item.tasks.length+'）' : item.reason ? '查看原因' : '任务依据（'+item.tasks.length+'）'}}</span>
-              </summary>
-              <div class="op-more-body">
-                <p class="op-reason" v-if="item.reason">{{item.reason}}</p>
-                <div class="op-tasks" v-if="item.tasks && item.tasks.length">
-                  <span class="op-tasks-label">任务依据</span>
-                  <button type="button" class="op-task-link" v-for="t in item.tasks" :key="t" @click="openTask(t)">
-                    <span>{{rows.find(r=>r.task===t)?.taskTitle||t}}</span><span class="op-task-arr" aria-hidden="true">›</span>
-                  </button>
-                </div>
-              </div>
-            </details>
-          </div>
-        </div>
-
-        <button type="button" class="op-data-toggle" v-if="optFilter==='all' && dataCount" :aria-expanded="dataOpen" @click="dataOpen=!dataOpen">
-          <span class="op-dot op-dot-faint" aria-hidden="true"></span>
-          <span>{{dataOpen ? '收起数据完善提示' : '展开 '+dataCount+' 条数据完善提示'}}</span>
-          <span class="op-chev" :class="{'op-chev-open': dataOpen}" aria-hidden="true">›</span>
-        </button>
-      </section>
-
-      <section class="op-models" v-if="opt && proposals.filter(c=>c.stage).length" aria-label="模型调整建议">
-        <div class="op-models-head">
-          <span class="op-models-title"><icon name="tree"></icon><span>待确认模型调整</span></span>
-          <span class="op-models-note">只影响新委派</span>
-        </div>
-        <div class="op-model-list">
-          <div class="op-model-row" v-for="c in proposals.filter(c=>c.stage)" :key="c.label">
-            <div class="op-model-info">
-              <strong class="op-model-label">{{c.label}}</strong>
-              <span class="op-change-val">{{changeText(c)}}</span>
-            </div>
-            <div class="op-change-acts">
-              <button type="button" class="op-btn" @click="policyTab=c.stage?0:3">手动调整</button>
-              <button type="button" class="op-btn op-btn-apply" :disabled="!live||offline||!!optBusy" @click="optPost('apply',c)">确认应用</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <div class="op-folds" v-if="opt">
-        <details class="op-fold">
-          <summary class="op-fold-sum">
-            <span class="op-fold-title"><icon name="clock"></icon><span>超时调整效果</span></span>
-            <span class="op-fold-meta">当前 v{{opt.stats.version}} · 超时任务 / 独立任务</span>
-            <span class="op-chev" aria-hidden="true">›</span>
-          </summary>
-          <div class="op-fold-body">
-            <div class="op-grid-wrap">
-              <div class="op-grid">
-                <div class="op-grid-row op-grid-head">
-                  <span>档位</span>
-                  <span>{{opt.stats.version?'上版 v'+(opt.stats.version-1):'上版'}}</span>
-                  <span>当前 v{{opt.stats.version}}</span>
-                  <span>超时率变化</span>
-                </div>
-                <div class="op-grid-row" v-for="m in opt.stats.effects" :key="m.name">
-                  <span class="op-grid-name">{{m.name}}</span>
-                  <span class="op-num" v-for="(g, gi) in [m.before,m.after]" :key="gi">{{g.total?g.timeouts+' / '+g.total:'—'}}</span>
-                  <span class="op-num" :class="m.delta==null?'op-delta-na':m.delta>0?'op-delta-bad':m.delta<0?'op-delta-ok':''">{{m.delta==null?'样本不足':(m.delta>0?'+':'')+m.delta+' 个百分点'}}</span>
-                </div>
-              </div>
-            </div>
-            <p class="op-footnote">仅统计明确记录档位与版本的已完成任务，排除人工停止。两版各满 3 个任务才比较，差异仅供参考。</p>
-          </div>
-        </details>
-
-        <details class="op-fold">
-          <summary class="op-fold-sum">
-            <span class="op-fold-title"><icon name="layers"></icon><span>历史诊断</span></span>
-            <span class="op-fold-meta">{{oldReviews.length ? oldReviews.length+' 条记录 · ' : ''}}过期建议仅供回顾</span>
-            <span class="op-chev" aria-hidden="true">›</span>
-          </summary>
-          <div class="op-fold-body">
-            <p class="op-empty-inline" v-if="!oldReviews.length">暂无历史报告。</p>
-            <div class="op-hist-list" v-else>
-              <details class="op-hist" v-for="(r, ri) in oldReviews" :key="(r.at||'')+'-'+ri">
-                <summary class="op-hist-sum">
-                  <span class="op-chev op-chev-sm" aria-hidden="true">›</span>
-                  <span class="op-hist-label">{{r.at}} UTC · {{r.source}}</span>
-                  <span class="op-hist-tag">已过期</span>
-                </summary>
-                <div class="op-hist-body">
-                  <p class="op-ai-text" v-if="r.reason">{{r.reason}}</p>
-                  <div class="op-hist-changes" v-if="r.changes && r.changes.length">
-                    <div class="op-hist-change" v-for="(c, ci) in r.changes" :key="ci">
-                      <strong>{{c.label}}</strong><span>{{changeText(c)}}</span>
-                    </div>
-                  </div>
-                  <div class="op-hist-items" v-if="r.items && r.items.length">
-                    <div class="op-hist-item" v-for="(item, ii) in r.items" :key="ii">
-                      <strong>{{item.title}}</strong>
-                      <p v-if="item.reason">{{item.reason}}</p>
-                      <p class="op-hist-act" v-if="item.action">{{item.action}}</p>
-                    </div>
-                  </div>
-                </div>
-              </details>
-            </div>
-          </div>
-        </details>
-      </div>
-    </div>
+    <div class="line blockTitle"><icon name="spark"></icon>AI 诊断摘要<button class="push" @click="policyTab=1">查看诊断　›</button></div>
+    <article class="rule"><button class="insight" v-for="(item,i) in reviewItems" @click="policyTab=1;finding=i"><span class="mark"></span>{{item.title}}<small class="push">{{item.tasks.length}} 个任务　›</small></button><p v-if="!reviewItems.length">{{reviewStatus}}</p></article>
   </template>
+  <section v-if="policyTab===1" class="diagnosis" aria-label="AI 诊断">
+    <div class="diagnosis-head">
+      <small>本地分析　·　{{summaries.length}} 个任务　/　{{rows.length}} 轮委派</small>
+      <h2>{{diagnosisTitle}}</h2>
+      <p v-if="analysis?.stale">执行记录已更新，重新分析后才能使用策略草稿。</p>
+      <p v-else-if="drafts.length">展开查看调整依据和影响范围。确认后才会生成新的策略版本。</p>
+      <p v-else-if="reviewItems.length">主控已提交复核意见，可展开查看依据和关联任务。</p>
+      <p v-else-if="!rows.length">完成首次委派并记录验收结果后，可在这里查看分析。</p>
+      <p v-else-if="!analysis?.report">尚未生成本地分析。请先运行 <code>board.py analyze --refresh</code>。</p>
+      <p v-else>已评分 {{summaries.filter(gradedTask).length}} 个任务，{{stageCount}} 轮记录了执行阶段。{{analysis.report.suggestions.length?'已有模型对照，暂无适用于当前配置的调整。':'暂无符合条件的模型对照或时限调整。'}}</p>
+      <p role="status" v-if="draftMessage">{{draftMessage}}</p>
+    </div>
+    <details v-for="d in drafts" :key="JSON.stringify(d)" class="diagnosis-row recommendation">
+      <summary><span>{{draftLabel(d)}}</span><small>{{d.stage?'模型调整':'时限调整'}}</small></summary>
+      <div class="diagnosis-body">
+        <p>{{d.reason}}</p>
+        <p v-if="d.stage">依据来自 {{d.category}} · {{d.role}} / {{d.capability}}。保存后将影响该阶段的全部默认委派。</p>
+        <p v-else>共享档位影响 {{d.stages.join('、')}}，以及显式指定此档位的其他阶段。</p>
+        <button v-if="live" class="solid" :disabled="applying||offline" @click="applyDraft(d)">确认并保存新版本</button>
+        <small v-else>离线快照仅供查看</small>
+      </div>
+    </details>
+    <details v-for="(item,i) in reviewItems" :key="strategy.review.at+i" :open="finding===i" class="diagnosis-row recommendation">
+      <summary><span>{{item.title}}</span><small>主控建议</small></summary>
+      <div class="diagnosis-body">
+        <b>{{item.action}}</b><p>{{item.reason}}</p>
+        <div class="line refs"><small>任务依据</small><button class="box" v-for="t in item.tasks" @click="openTask(t)">{{t}}　›</button></div>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>诊断依据</span><small>{{stageCount}} / {{rows.length}} 轮有阶段记录</small></summary>
+      <div class="diagnosis-body">
+        <dl class="diagnosis-stats">
+          <div v-for="v in evidenceStats"><dt>{{v[0]}}</dt><dd>{{v[1]}} / {{v[2]}}</dd></div>
+        </dl>
+        <p>模型比较要求任务类型、阶段、角色和能力一致，每个候选至少有 {{strategy.threshold}} 个独立任务。缺少执行阶段的轮次只计入统计。</p>
+        <p>同一时限配置至少有 3 个任务，其中至少 2 个超时且占比达到 30%，才考虑调整。人工加时和停止不参与建议。</p>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>诊断记录</span><small>{{diagnosisHistory.length}} 次</small></summary>
+      <div class="diagnosis-body">
+        <p v-if="!diagnosisHistory.length">还没有诊断记录。</p>
+        <details v-for="h in diagnosisHistory" class="diagnosis-entry">
+          <summary><span>{{h.source}}　{{h.at}} UTC</span><small>{{h.stale?'历史记录，仅供查看':'当前证据'}}</small></summary>
+          <p v-if="h.reason">{{h.reason}}</p>
+          <div v-for="v in h.items"><b>{{v.title}}</b><p>{{v.reason}}</p><p>{{v.action}}</p></div>
+          <p v-for="v in h.changes">{{draftLabel(v)}}</p>
+        </details>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>如何更新诊断</span><small>本地分析与可选模型复核</small></summary>
+      <div class="diagnosis-body">
+        <p>使用当前看板对应的数据库。自定义库请在子命令前加 <code>--db 路径</code>。</p>
+        <p>本地重算　<code>python3 board.py analyze --refresh</code>，不调用模型。</p>
+        <p>主控复核　<code>python3 board.py diagnose</code>，按最新证据提交建议。</p>
+        <p>模型复核　<code>python3 board.py diagnose --model qwen3.8-flash</code>，仅在授权后使用千问订阅，发送匿名对照统计。</p>
+      </div>
+    </details>
+  </section>
   <template v-if="policyTab===2">
-    <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由 Skill 和脚本内容生成。</p>
+    <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由生效的模型、时限和内置规则生成。</p>
       <div class="revision" v-for="v in strategy.history"><time>{{v.at}} UTC</time><b>{{v.version.slice(0,8)}}</b>
-        <span>{{v.initial?'首次读取':[v.added.length?'新识别 '+v.added.join('、'):'',v.removed.length?'不再识别 '+v.removed.join('、'):''].filter(Boolean).join(' · ')||'来源文件变化，识别的条目名称未变'}}</span>
+        <span>{{v.initial?'首次读取':[v.added.length?'新识别 '+v.added.join('、'):'',v.removed.length?'不再识别 '+v.removed.join('、'):''].filter(Boolean).join(' · ')||'策略内容或版本变更'}}</span>
       </div>
       <p v-if="!strategy.history.length">暂无可核实的规则版本。</p>
     </article>
   </template>
 </template>
 <template v-if="screen==='analysis'">
+  <article v-if="analysis?.report" class="taskDoc">
+    <div class="line"><b>本地分析 · 全部已登记任务</b><small class="push">{{analysis.stale?'数据已变化，等待重算':analysis.updated+' UTC'}}</small></div>
+    <p>主控直做 {{analysis.report.choices.direct||0}}　委派 {{analysis.report.choices.delegate||0}}　混合 {{analysis.report.choices.hybrid||0}}　受阻 {{analysis.report.choices.blocked||0}}　已结项 {{analysis.report.closed}}</p>
+    <template v-if="!analysis.stale">
+      <small v-if="!analysis.report.suggestions.length">尚无足够的同类对照证据支持调整策略。</small>
+      <p v-for="s in analysis.report.suggestions">{{s.category}} / {{s.stage}} · 建议复核 {{s.candidate.agent}} / {{s.candidate.model}}（{{s.candidate.samples}} 项，平均 {{s.candidate.score}}）与 {{s.comparison.agent}} / {{s.comparison.model}}（{{s.comparison.samples}} 项，平均 {{s.comparison.score}}）。</p>
+    </template>
+  </article>
+  <article class="analysisPanel">
+    <div class="line blockTitle"><icon name="pulse"></icon>执行可靠性<small class="push">本期 · 按轮次统计</small></div>
+    <div class="reliability" v-for="r in reliability">
+      <span class="line"><brand :engine="r.name"></brand><b>{{r.name}}</b></span>
+      <small v-if="!r.count">本期无委派记录</small>
+      <div v-else class="line">
+        <b>可评分交付 {{r.delivered}} / {{r.count}} · {{pctInt(r.delivered,r.count)}}</b>
+        <span :class="{alert:r.failed}">运行故障 {{r.failed}} · {{pctInt(r.failed,r.count)}}</span><span>超时 {{r.timeouts}} · {{pctInt(r.timeouts,r.count)}}</span>
+        <span>状态未知 {{r.unknown}}</span><span>待复核 {{r.pending}}</span><span>未结束 {{r.active}}</span><span>主控接管 {{r.takeovers}} · {{pctInt(r.takeovers,r.count)}}</span>
+        <small v-if="r.causes.size" class="line causeCounts">
+          <span v-for="[label,count] in r.causes" :key="label">{{label}} × {{count}}</span>
+        </small>
+      </div>
+    </div>
+    <p class="note">交付仅统计已完成复核的提交。执行失败、审核受阻及写回受阻不计质量分。接管前有独立审核证据的拒绝保留评分。</p>
+  </article>
+  <article class="analysisPanel">
+    <div class="line blockTitle"><icon name="clock"></icon>超时分析<small class="push">全部任务 · 按相同策略分组</small></div>
+    <p v-if="analysis?.stale" class="note">数据已变化，重算完成后再显示建议。</p>
+    <p v-else-if="!timeoutGroups.length" class="note">暂无可比较的时限记录。</p>
+    <section v-for="g in timeoutGroups" class="timeoutGroup">
+      <div class="line"><b>{{g.agent}} · {{g.stage||'阶段未知'}}</b>
+        <small>{{g.fixed?'固定':'动态'}} · {{g.profile||'无档位'}} · {{g.version==null?'版本未知':'v'+g.version}}</small>
+        <span class="push">超时 {{g.timeouts}} / {{g.samples}} 项</span></div>
+      <p><span v-if="!g.fixed">无进展 {{g.idleSeconds}} 秒 · </span>总时限 {{g.limitSeconds}} 秒
+        <b v-if="g.suggestion" class="alert">建议将{{g.suggestion.field==='idle'?'无进展期限':'总时限'}}从 {{g.suggestion.from}} 调整到 {{g.suggestion.to}} 秒</b>
+        <small v-else>{{g.fixed?'固定时限不参与动态调整':'保持当前设置'}}</small></p>
+      <p v-if="g.impact">上版 v{{g.impact.previous}} 超时 {{g.impact.timeouts}} / {{g.impact.samples}} 项 ·
+        {{g.impact.delta==null?'样本不足，暂不比较':('超时率变化 '+(g.impact.delta>0?'+':'')+g.impact.delta+' 个百分点')}} · 仅供观察</p>
+      <div class="line" v-if="g.tasks.length"><small>超时任务</small>
+        <button v-for="t in g.tasks" :title="t" @click="openTask(t)">{{t}} ›</button></div>
+    </section>
+  </article>
   <div class="line blockTitle"><icon name="pulse"></icon>交付与效率<small class="push">已评分 {{graded.length}} / {{recent.length}}</small></div>
   <div class="metrics">
     <article class="metric" v-for="m in [metrics[0],passMetric,metrics[1],metrics[3]]"><b>{{m[0]}}</b><strong>{{m[1]}}</strong><small>{{m[2]}}</small></article>
   </div>
   <article class="analysisPanel">
-    <div class="line blockTitle"><icon name="bars"></icon>用量与节约<small class="push">本期 {{usageSummary.tasks}} 个任务 · {{usageSummary.runs}} 次委派</small></div>
+    <div class="line blockTitle"><icon name="bars"></icon>用量与节约<small class="push">本期 {{usageSummary.tasks}} 个任务 · {{usageSummary.runs}} 轮委派</small></div>
     <div class="breakdown">
       <div><small>GPT 主控用量</small><strong :title="exactTitle(usageSummary.leadTokens)">{{num(usageSummary.leadTokens)}}</strong><small>{{usageSummary.leadKnown}} / {{usageSummary.tasks}} 任务已报</small></div>
       <div><small>GPT 节约率</small><strong :title="usageSummary.gptSaved!=null?'基线 '+exactNum(usageSummary.gptBase)+' token · GPT 主控 '+exactNum(usageSummary.gptUsed)+' token':undefined">{{rateText(usageSummary.gptSaved)}}</strong><small>{{usageSummary.gptComparable?usageSummary.gptComparable+' / '+usageSummary.tasks+' 任务可比':'缺少基线或主控用量'}}</small></div>
       <div><small>总体用量</small><strong :title="exactTitle(usageSummary.totalTokens)">{{num(usageSummary.totalTokens)}}</strong><small>{{usageSummary.totalKnown}} / {{usageSummary.tasks}} 任务完整</small></div>
       <div><small>总体节约率</small><strong :title="usageSummary.totalSaved!=null?'基线 '+exactNum(usageSummary.totalBase)+' token · 总体 '+exactNum(usageSummary.totalUsed)+' token':undefined">{{rateText(usageSummary.totalSaved)}}</strong><small>{{usageSummary.totalComparable?usageSummary.totalComparable+' / '+usageSummary.tasks+' 任务可比':'缺少完整用量或基线'}}</small></div>
-      <div><small>委派用量</small><strong :title="exactTitle(usageSummary.agyTokens)">{{num(usageSummary.agyTokens)}}</strong><small>{{usageSummary.agyKnown}} / {{usageSummary.runs}} 次已报</small></div>
+      <div><small>委派用量</small><strong :title="exactTitle(usageSummary.agyTokens)">{{num(usageSummary.agyTokens)}}</strong><small>{{usageSummary.agyKnown}} / {{usageSummary.runs}} 轮已报</small></div>
     </div>
     <div class="coverageRow">
       <div class="line coverageLabel">GPT 主控覆盖 <b>{{pctInt(usageSummary.leadKnown,usageSummary.tasks)}}</b><div class="progress"><span :style="{width:usageSummary.leadCoverage*100+'%'}"></span></div></div>
       <div class="line coverageLabel">总体完整覆盖 <b>{{pctInt(usageSummary.totalKnown,usageSummary.tasks)}}</b><div class="progress"><span :style="{width:usageSummary.totalCoverage*100+'%'}"></span></div></div>
-      <div class="line coverageLabel">执行端 轮次覆盖 <b>{{pctInt(usageSummary.agyKnown,usageSummary.runs)}}</b><div class="progress"><span :style="{width:usageSummary.agyCoverage*100+'%'}"></span></div></div>
-    </div>
-    <div class="line" v-if="usageSummary.executors.length">
-      <small v-for="e in usageSummary.executors" :title="exactTitle(e.total)">{{e.name}}　{{num(e.total)}} token · {{e.known}}/{{e.count}} 轮已报</small>
+      <div class="line coverageLabel">执行端轮次覆盖 <b>{{pctInt(usageSummary.agyKnown,usageSummary.runs)}}</b><div class="progress"><span :style="{width:usageSummary.agyCoverage*100+'%'}"></span></div></div>
     </div>
     <div class="agyDetail">
       <div v-for="item in usageStats.slice(1)"><small>执行端 {{item[0]}}</small><b :title="exactTitle(item[1])">{{num(item[1])}}</b><small>{{item[2]}}/{{recentRuns.length}} 轮</small></div>
     </div>
-    <small>仅统计已上报项，缺失不按 0 计入且不推断费用。GPT 节约率需非零基线与主控用量。总体用量与总体节约率需主控与全部委派轮次完整。执行端总量取 CLI 汇总，不叠加可能重复的思考与缓存。</small>
+    <small>仅统计已上报项，缺失不按 0 计入且不推断费用。GPT 节约率需非零基线与主控用量。总体用量与总体节约率需主控与全部 执行端轮次完整。执行端总量取 CLI 汇总，不叠加可能重复的思考与缓存。</small>
   </article>
   <article class="analysisPanel">
-    <div class="line blockTitle"><icon name="layers"></icon>分模型表现<small class="push">按执行者统计</small></div>
+    <div class="line blockTitle"><icon name="layers"></icon>模型质量<small class="push">各执行端 · 本期已交付</small></div>
     <div class="hscroll">
-      <div class="compare head"><span>CLI 模型</span><span>任务数</span><span>执行轮次</span><span>平均执行耗时</span><span>已报 Token</span><span>模型分</span></div>
-      <button class="compare" v-for="r in models" @click="center();modelFilter=r.name;periodOnly=true"><span :title="r.name">{{r.name}}</span><span>{{r.tasks}}</span><span>{{r.count}}</span><span>{{r.avg}}</span><span :title="(r.tokens!=null?exactNum(r.tokens)+' token':'未上报')+' · '+r.known+'/'+r.count+' 次已报'">{{num(r.tokens)}} <small>({{r.known}}/{{r.count}})</small></span><b>{{r.score}}　›</b></button>
+      <div class="compare head"><span>执行端 / 阶段 / 模型</span><span>任务数</span><span>交付轮次</span><span>平均执行耗时</span><span>已报 Token</span><span>模型分</span></div>
+      <button class="compare" v-for="r in models" @click="center();modelFilter=r.name;periodOnly=true"><span :title="r.agent+' · '+r.stage+' · '+r.name">{{r.agent}} · {{r.stage}} · {{r.name}}</span><span>{{r.tasks}}</span><span>{{r.count}}</span><span>{{r.avg}}</span><span :title="(r.tokens!=null?exactNum(r.tokens)+' token':'未上报')+' · '+r.known+'/'+r.count+' 轮已报'">{{num(r.tokens)}} <small>({{r.known}}/{{r.count}})</small></span><b>{{r.score}}　›</b></button>
     </div>
-    <p class="note">执行耗时只统计有结束记录的轮次，模型分按独立任务平均。未记录模型的任务不参与模型评分。</p>
+    <p class="note">只统计有交付记录的轮次，按同一执行端、阶段和模型对独立任务等权计算。未上报模型标识的交付不计分。</p>
   </article>
   <div class="line blockTitle"><icon name="layers"></icon>按任务类型排名<small class="push">全部已评分任务 · 每组至少 {{strategy.threshold}} 项</small></div>
   <article v-for="group in policies" class="rule">
     <div class="line"><b>{{group.name}}</b><small>已评分 {{group.total}} 次</small><span class="tag push" :class="group.winner?'good':'waiting'">{{group.winner?'有可用建议':'保持主控选择'}}</span></div>
-    <p>{{group.winner?'当前建议 '+group.winner.agent+' · '+group.winner.model+'，合格组合中平均分最高。':'尚无合格组合，暂不建议更换模型。'}}</p>
+    <p>{{group.winner?'当前建议 '+group.winner.stage+' · '+group.winner.agent+' · '+group.winner.model+'，同阶段同能力候选平均分较高。':'等待有效的同类对照报告，暂不建议更换模型。'}}</p>
     <div class="hscroll" v-if="group.options.length">
       <div class="policyGrid head"><span>执行者与模型</span><span>独立任务</span><span>平均分</span><span>采样进度</span><span>建议</span></div>
       <button v-for="r in group.options" class="policyGrid" @click="evidence(r)">
-        <span :title="r.agent+' · '+r.model">{{r.agent}} · {{r.model}}</span><b>{{r.samples}}</b><b>{{r.score}}</b>
+        <span :title="r.agent+' · '+r.model">{{r.stage||'阶段未知'}} · {{r.agent}} · {{r.model}}</span><b>{{r.samples}}</b><b>{{r.score}}</b>
         <span class="progress"><span :style="{width:Math.min(100,100*r.samples/strategy.threshold)+'%'}"></span></span>
-        <span>{{!r.eligible?'积累样本':firstChoice(r)?'优先':'备选'}}　›</span>
+        <span>{{!r.eligible?'积累样本':group.winner===r?'建议复核':'仅统计'}}　›</span>
       </button>
     </div>
     <button class="box" @click="center('已评分');category=group.name">查看同类任务　›</button>
@@ -379,15 +322,23 @@
     <button :class="{selected:grouped}" @click="grouped=true">按项目</button>
     <button :class="{selected:!grouped}" @click="grouped=false">平铺</button>
   </div>
+  <select class="failureSelect" aria-label="按任务类型筛选" v-model="category">
+    <option value="">全部类型</option>
+    <option v-for="name in categories">{{name}}</option>
+  </select>
   <div class="filterBar line">
     <button v-if="scope==='待跟进'" class="on" @click="scope='全部'">待跟进 ×</button>
     <button v-for="s in scopes" :class="{on:s.name===scope}" @click="scope=s.name">{{s.name}} <small>{{s.count}}</small></button>
   </div>
+  <select v-if="failureOptions.length" class="failureSelect" aria-label="按失败原因筛选任务" v-model="failureFilter">
+    <option value="">全部失败原因</option>
+    <option v-for="reason in failureOptions" :value="reason">{{reason}}</option>
+  </select>
   <select class="statusSelect" aria-label="执行状态" v-model="scope">
     <option v-if="scope==='待跟进'">待跟进</option>
     <option v-for="s in scopes" :value="s.name">{{s.name}} ({{s.count}})</option>
   </select>
-  <label class="sideSearch line"><icon name="search"></icon><input type="search" class="filter" placeholder="搜索项目、任务、分工或模型" v-model="filter"></label>
+  <label class="sideSearch line"><icon name="search"></icon><input type="search" class="filter" placeholder="搜索任务、分工、类型或模型" v-model="filter"></label>
   <div class="conditions" v-if="grading!=='全部'||category||modelFilter||periodOnly">
     <button v-if="grading!=='全部'" @click="grading='全部'">{{grading}} ×</button>
     <button v-if="category" :title="category" @click="category=''"><span>{{category}}</span> ×</button>
@@ -397,7 +348,7 @@
   </div>
 </div>
 <div class="hscroll">
-<div class="hist head"><span>任务</span><span>启动时间</span><span>类型</span><span>委派模型</span><span>次数</span><span>交付状态</span><span>跨度</span><span>委派 Token</span><span>返工</span><span>任务分</span></div>
+<div class="hist head"><span>任务</span><span>启动时间</span><span>类型</span><span>委派模型</span><span>轮次</span><span>交付状态</span><span>跨度</span><span>委派 Token</span><span>返工</span><span>任务分</span></div>
 <template v-for="g in taskGroups" :key="g.key">
 <button v-if="g.title" class="projectRow" :aria-expanded="g.open" :disabled="g.forced" @click="toggleProject(g)">
   <span class="arrow">{{g.open?'▾':'▸'}}</span><b>{{g.title}}</b>
@@ -408,24 +359,25 @@
 <template v-if="g.open">
 <button class="hist" v-for="a in g.tasks" :key="a.task" @click="openTask(a.task)">
   <b :title="a.task">{{a.title}}</b><time>{{stamp(a.first).slice(0,19)}}</time><span :title="a.report?.category">{{a.report?.category||'待分类'}}</span>
-  <span :title="a.models.join(' / ')">{{a.models[0]}}{{a.models.length>1?' +'+(a.models.length-1):''}}</span><span>{{a.runs.length}}</span>
+  <span :title="a.models.join(' / ')">{{a.models[0]||'—'}}{{a.models.length>1?' +'+(a.models.length-1):''}}</span><span>{{a.runs.length}}</span>
   <span class="tag" :style="{color:a.color}">{{a.state}}</span><time>{{duration(a.elapsed)}}</time>
-  <span :title="(a.tokens!=null?exactNum(a.tokens)+' token':'未上报')+' · '+a.covered+'/'+a.runs.length+' 次上报'+(a.leadTokens!=null?' · GPT 主控 '+exactNum(a.leadTokens)+' token':'')">{{num(a.tokens)}} <small v-if="a.covered<a.runs.length">({{a.covered}}/{{a.runs.length}})</small></span>
-  <span>{{a.report?.rework_runs.length??'—'}}</span><b>{{a.report?.score??'—'}}</b>
+  <span :title="(a.tokens!=null?exactNum(a.tokens)+' token':'未上报')+' · '+a.covered+'/'+a.runs.length+' 轮上报'+(a.leadTokens!=null?' · GPT 主控 '+exactNum(a.leadTokens)+' token':'')">{{num(a.tokens)}} <small v-if="a.covered<a.runs.length">({{a.covered}}/{{a.runs.length}})</small></span>
+  <span>{{a.report?.rework_runs.length??'—'}}</span><b>{{gradedTask(a)?a.report.score:'—'}}</b>
 </button>
-</template></template>
+</template>
+</template>
 <p v-if="!shown.length">{{screen==='home'?'暂无已完成任务':'没有匹配任务'}}</p>
 </div></article>
 </div></div>
 <template v-else-if="active">
 <div class="tabs line"><button :class="{selected:!detail}" @click="tab(false)">执行概况</button><button :class="{selected:detail}" @click="tab(true)">执行详情</button>
-<small class="push"><span v-if="detail" class="task-date">{{stamp(first).slice(0,10)}}　·　Codex → {{[...new Set(runs.map(worker))].join(' / ')}}　·　</span>{{active.works}} 项分工 · {{active.runs.length}} 次委派<span v-if="active.rounds>1"> · 最多 {{active.rounds}} 轮</span>　·　<span :title="exactTitle(active.leadTokens)">GPT {{num(active.leadTokens)}}</span>　·　<span :title="exactTitle(active.tokens)">执行端 {{num(active.tokens)}}</span></small>
+<small class="push"><span v-if="detail" class="task-date">{{stamp(first).slice(0,10)}}　·　Codex 主控　·　</span>{{active.runs.length}} 轮委派　·　<span :title="exactTitle(active.leadTokens)">GPT {{num(active.leadTokens)}}</span>　·　<span :title="exactTitle(active.tokens)">执行端 {{num(active.tokens)}}</span></small>
 <div v-if="detail" class="stats"><div v-for="s in stats" :style="{color:s.color}"><i></i>{{s.label}} <b>{{s.count}}</b></div></div>
 </div>
 <div class="scroll" :key="task" v-if="!detail"><div class="wrap">
 <div class="headline line"><h1>{{active.title}}</h1><span class="tag" :style="{color:active.color}">{{active.state}}</span><button class="push box" @click="tab(true)">查看画布 →</button></div>
 <div class="metrics">
-<div class="metric"><div>任务评分</div><strong class="blue">{{report?.score??'—'}}</strong><small>{{report?'权重覆盖 '+report.coverage+'%':'等待主控评估'}}</small></div>
+<div class="metric"><div>任务评分</div><strong class="blue">{{gradedTask(active)?report.score:'—'}}</strong><small>{{gradedTask(active)?'权重覆盖 '+report.coverage+'%':report?'无交付评分':'等待主控评估'}}</small></div>
 <div class="metric"><div>任务跨度</div><strong>{{duration(active.elapsed)}}</strong><small>首个启动 → 最后记录</small></div>
 <div class="metric"><div>GPT 主控用量</div><strong :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</strong><small :title="exactTitle(active.totalTokens,' token（主控 + 执行端）')">{{active.leadTokens!=null?'主控已上报':'主控未上报'}} · 总体 {{num(active.totalTokens)}}</small></div>
 <div class="metric"><div>GPT 节约率</div><strong :title="active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · GPT 主控 '+exactNum(active.leadTokens)+' token':undefined">{{rateText(active.gptSaved)}}</strong><small :title="active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':exactTitle(active.baselineTokens,' token（基线）')">总体节约 {{rateText(active.totalSaved)}} · {{active.baselineTokens!=null?'基线 '+num(active.baselineTokens):'缺少基线'}}</small></div>
@@ -434,8 +386,13 @@
 <article><div class="line"><b>本次代理策略</b><span class="tag push">{{report?.category||'待分类'}}</span></div>
 <p>{{report?.strategy||'本次策略尚未登记'}}</p><h3>主控评价 · Codex</h3><p>{{report?.reason||'等待验收与结项'}}</p></article>
 <article><div class="line"><b>评分明细</b><small class="push">返工 {{report?.rework_runs.length??'—'}} 次</small></div>
-<div class="dimension" v-for="v in dimensions"><span>{{v[1]}} <small>{{v[2]}}%</small></span><div><div :style="{width:(report?.parts[v[0]]??0)+'%'}"></div></div><b>{{report?.parts[v[0]]??'—'}}</b></div>
-<small>缺失项不参与加权 · 评分规则 v1</small></article>
+<div class="dimension" v-for="v in gradedTask(active)?dimensions:[]"><span>{{v[1]}} <small>{{v[2]}}%</small></span><div><div :style="{width:(report?.parts[v[0]]??0)+'%'}"></div></div><b>{{report?.parts[v[0]]??'—'}}</b></div>
+<small>缺失项不参与加权 · 仅对交付结果评分</small>
+<details class="sources" v-if="report?.projectionVersion">
+<summary>原始评分 {{report.originalScore??'—'}} · 当前评分 {{report.score??'—'}} · {{Object.keys(report.scores).length}} / {{runs.length}} 轮</summary>
+<p>原始版本 {{report.version??'未知'}} · 当前算法 v{{report.projectionVersion}}</p>
+<p v-for="(why,id) in report.excluded">{{id.slice(0,8)}} · {{why}}</p>
+</details></article>
 </div>
 <article class="usage"><div class="line"><b>Agent 用量与模型评分</b><small class="push">单位 · token（悬浮看精确值）</small></div>
 <div class="breakdown usageSummary">
@@ -443,14 +400,14 @@
   <div><small>GPT 节约率</small><strong :title="active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · GPT 主控 '+exactNum(active.leadTokens)+' token':undefined">{{rateText(active.gptSaved)}}</strong><small :title="exactTitle(active.baselineTokens,' token（基线）')">{{active.gptSaved!=null?'基线 '+num(active.baselineTokens):'缺少基线或主控用量'}}</small></div>
   <div><small>总体用量</small><strong :title="exactTitle(active.totalTokens)">{{num(active.totalTokens)}}</strong><small>{{active.totalTokens!=null?'主控 + 执行端 完整':'主控或 执行端 未报全'}}</small></div>
   <div><small>总体节约率</small><strong :title="active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':undefined">{{rateText(active.totalSaved)}}</strong><small>{{active.totalSaved!=null?'主控 + 执行端 合计':'缺少完整用量或基线'}}</small></div>
-  <div><small>委派用量</small><strong :title="exactTitle(active.tokens)">{{num(active.tokens)}}</strong><small>{{active.covered}} / {{runs.length}} 次已报 ({{pctInt(active.covered,runs.length)}})</small></div>
+  <div><small>委派用量</small><strong :title="exactTitle(active.tokens)">{{num(active.tokens)}}</strong><small>{{active.covered}} / {{runs.length}} 轮已报 ({{pctInt(active.covered,runs.length)}})</small></div>
 </div>
 <div class="hscroll">
 <div class="use head"><span>Agent</span><span>分工</span><span>轮次</span><span>模型</span><span>输入</span><span>输出</span><span>思考</span><span>缓存读取</span><span>总量</span><span>本轮分</span></div>
 <div class="use"><b>Codex</b><span>主控</span><span>—</span><span>未上报</span><span v-for="k in 4">—</span><b :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</b><span>—</span></div>
-<button class="use" v-for="r in runs" @click="inspectRun(r)"><span>{{worker(r)}}</span><b :title="r.work">{{r.workTitle}}</b><span>R{{ordinal(r)}}</span>
-<span :title="model(r)">{{model(r)}}</span><span v-for="k in tokens" :title="exactTitle(usage(r)?.[k[0]])">{{num(usage(r)?.[k[0]])}}</span><b class="blue">{{report?.scores[r.run]??'—'}}</b></button>
-</div><small>— 表示未上报，缺失不按 0 计入且不推断费用。思考与缓存可能已计入输入或输出，执行端 总量取 CLI 最终值。模型分为主控对本轮的评价。</small></article>
+<button class="use" v-for="r in runs" @click="inspectRun(r)"><span>{{r.engine||'Antigravity'}}</span><b :title="r.work">{{r.workTitle}}</b><span>R{{ordinal(r)}}</span>
+<span :title="model(r)">{{model(r)}}</span><span v-for="k in tokens" :title="exactTitle(usage(r)?.[k[0]])">{{num(usage(r)?.[k[0]])}}</span><b class="blue">{{runScore(r,report)??'—'}}</b></button>
+</div><small>— 表示未上报，缺失不按 0 计入且不推断费用。思考与缓存可能已计入输入或输出，执行端总量取 CLI 最终值。模型分为主控对本轮的评价。</small></article>
 </div></div>
 <template v-else>
 <main>
@@ -473,12 +430,12 @@
             <circle :cx="edge.end.x" :cy="edge.end.y" r="4" fill="white"/>
           </g>
         </svg>
-        <button v-for="(n,k) in nodes" :key="n.id" :data-index="k" class="node" @mouseenter="hovered=k" @mouseleave="hovered=null" :class="{selected:panel&&chosen===k,ghost:n.state==='future'}"
+        <button v-for="(n,k) in nodes" :key="n.id" :data-index="k" class="node" :class="{selected:panel&&chosen===k,ghost:n.state==='future'}"
           :style="{left:n.x+'px',top:n.y+'px'}" @click="$event.detail===0 && pick(k)">
-          <div class="line"><brand :root="!k" :engine="n.record?.engine"></brand><b>{{k?worker(n.record):'Codex'}}</b><span class="tag push" :style="{color:n.color}"><i></i>{{n.label}}</span></div>
+          <div class="line"><brand :engine="n.engine"></brand><b>{{n.engine}}</b><span class="tag push" :title="n.label" :style="{color:n.color}"><i></i>{{n.label}}</span></div>
           <h2 :title="k?runs[k-1].work:task">{{n.name}}</h2>
           <div v-if="k" class="model" :title="model(n.record)">模型 · {{model(n.record)}}</div>
-          <div class="muted">{{n.note}}</div>
+          <div class="muted nodeNote" :class="{alert:n.record?.takeover,good:n.retry}" :title="n.note">{{n.note}}</div>
           <div class="line bottom"><span :title="exactTitle(k?usage(n.record)?.total_tokens:(cursor===null?active.leadTokens:null))">{{k?(usage(n.record)?.total_tokens!=null?num(usage(n.record)?.total_tokens)+' token':'—'):'GPT 主控 · '+(cursor===null&&active.leadTokens!=null?num(active.leadTokens)+' token':'—')}}</span><time class="push">{{k?duration(n.elapsed):total+' 条事件'}}</time></div>
         </button>
       </div>
@@ -505,7 +462,7 @@
     <div v-else class="table">
       <div class="line caption"><b>委派列表</b><small class="push">按启动时间排序</small></div>
       <button class="row" v-for="(n,k) in nodes.slice(1)" :class="{on:chosen===k+1}" @click="pick(k+1)">
-        <b :title="n.name">{{n.name}}</b><span :style="{color:n.color}">{{n.label}}</span>
+        <b :title="n.name">{{n.name}}</b><span :style="{color:n.color}" :title="n.label+' · '+n.note">{{n.label}}</span>
 
         <small class="model" :title="model(n.record)">{{model(n.record)}}</small><span :title="exactTitle(usage(n.record)?.total_tokens)">{{usage(n.record)?.total_tokens!=null?num(usage(n.record)?.total_tokens)+' token':'—'}}</span><time>{{duration(n.elapsed)}}</time>
       </button>
@@ -513,50 +470,49 @@
   </div>
   <aside v-if="panel&&node">
     <div class="line muted">节点详情<button class="push" title="关闭详情" @click="panel=false"><icon name="close"></icon></button></div>
-    <div class="line identity"><brand :root="!chosen" :engine="current?.engine"></brand><b>{{chosen?worker(current):'Codex'}}</b><span class="tag push" :style="{color:node.color}"><i></i>{{node.label}}</span></div>
+    <div class="line identity"><brand :engine="node.engine"></brand><b>{{node.engine}}</b><span class="tag push" :title="node.label" :style="{color:node.color}"><i></i>{{node.label}}</span></div>
     <h2 :title="chosen?runs[chosen-1].work:task">{{node.name}}</h2>
     <template v-if="chosen&&current">
       <div class="rounds"><button v-for="r in siblings" :key="r.run" :class="{on:r.run===current.run}" @click="pickRun(r)">R{{ordinal(r)}}</button></div>
-      <run-prompt v-if="live" :key="current.run" :run="current.run"></run-prompt>
+      <run-prompt v-if="live" :key="current.run" :run="current.run" :brief="currentBrief"
+        :restricted="current.engine==='Codex'||!!current.audit||!!current.reviews"></run-prompt>
       <small v-else class="source">离线快照不含委派提示词</small>
       <div class="details">
-        <p>模型 <b class="model-name">{{model(current)}}</b></p>
-        <small v-if="current.events.some(e=>e.selected_model)" class="source">来源为 {{worker(current)}} 调用参数，服务端实际路由未确认。</small>
+        <p v-if="node.original||node.retry">关联轮次 <button class="jumpRun" @click="pickRun(node.original||node.retry)">{{node.relation}} ›</button></p>
+        <div v-if="current.takeover" class="run-reason"><b>主控已接管</b><div>{{current.takeover.reason}}</div></div>
+        <template v-if="current.resolution">
+          <p v-if="current.resolution.plannedOwner">计划 <b>{{current.resolution.plannedOwner}} {{current.resolution.plannedModel}}</b></p>
+          <p>选择依据 <b>{{current.resolution.reason}} {{current.resolution.version!=null?'· v'+current.resolution.version:''}}</b></p>
+          <p>请求 <b class="model-name">{{current.resolution.engine}} / {{current.resolution.model||'默认'}}</b></p>
+          <p v-if="current.resolution.observed">通道回报 <b class="model-name">{{current.resolution.observed}}</b></p>
+          <small class="source">服务端实际路由未确认</small>
+        </template>
+        <p v-else-if="current.route?.requested">请求模型 <b class="model-name">{{current.route.requested}}</b></p>
+        <p>已报告模型 <b class="model-name">{{model(current)}}</b></p>
+        <small v-if="current.events.some(e=>e.selected_model)" class="source">来源为 执行端 CLI 选择，服务端实际路由未确认。</small>
         <p>执行结果<b>{{result(current)}}</b></p><p>主控验收<b>{{verdict(current)}}</b></p>
-        <div class="run-reason" v-if="current.events.at(-1).reason || ['failed','rejected'].includes(current.events.at(-1).kind)">
-          <b>{{current.events.at(-1).kind==='failed'?'未完成原因':current.events.at(-1).kind==='rejected'?'验收未通过原因':'验收说明'}}</b>
-          <div>{{current.events.at(-1).reason || '此轮未记录原因'}}</div>
-        </div>
-        <div class="run-reason" v-if="current.takeover && cursor===null">
-          <b>主控接管完成</b><div>{{current.takeover.reason}}</div>
-        </div>
-        <template v-if="current.audit && cursor===null">
-          <p>独立审核<b>{{({pending:'等待审核与测试',blocked:'未通过',tested:'审核与测试通过'})[current.audit.verdict]}}</b></p>
-          <p v-if="current.audit.rev">交付版本<code :title="current.audit.rev">{{current.audit.rev.slice(0,12)}}</code></p>
-          <button v-if="current.audit.reviewer" class="pe-btn" @click="pickRun({run:current.audit.reviewer})">查看 agy 审核轮次</button>
+        <template v-if="node.limit">
+          <p>{{fixed(node.limit)?'固定':'动态'}}期限（自启动）<b>{{duration(node.limit.deadline_seconds*1000)}}</b></p>
+          <p v-if="!fixed(node.limit)">无进展 / 总时限<b>{{duration(node.limit.idle_seconds*1000)}} / {{duration(node.limit.max_seconds*1000)}}</b></p>
+          <p v-if="node.limit.grace_used||node.limit.extra_seconds">延时记录<b>{{node.limit.grace_used?'已宽限 ':''}}{{node.limit.extra_seconds?'追加 '+node.limit.extra_seconds+' 秒':''}}</b></p>
         </template>
-        <button v-if="current.reviews && cursor===null" class="pe-btn" @click="pickRun({run:current.reviews})">查看原编码轮次</button>
-        <p>执行耗时<b>{{duration(elapsed(current))}}</b></p>
-        <p v-if="!timeoutPolicy">超时时间<b>未记录</b></p>
-        <p v-else-if="timeoutPolicy.idle_seconds===timeoutPolicy.max_seconds">固定超时<b>{{duration(timeoutPolicy.max_seconds*1000)}}</b></p>
-        <template v-else>
-          <p>无进展超时<b>{{duration(timeoutPolicy.idle_seconds*1000)}}</b></p>
-          <p>总时长上限<b>{{duration(timeoutPolicy.max_seconds*1000)}}</b></p>
-          <p :title="'从本轮启动起计算，收到有效进展后自动延长'">{{done(current)?'最后时限':'当前时限'}}<b>{{duration(timeoutPolicy.deadline_seconds*1000)}}</b></p>
-        </template>
-        <template v-if="timeoutPolicy?.profile">
-          <p>超时策略<b>{{({review:'只读复核',implement:'普通编辑',complex:'复杂任务',assets:'素材生成'})[timeoutPolicy.profile]}} · {{timeoutPolicy.version==null?'自定义':'v'+timeoutPolicy.version}}</b></p>
-          <p>一次宽限<b>{{timeoutPolicy.grace_seconds?duration(timeoutPolicy.grace_seconds*1000)+(timeoutPolicy.grace_used?' · 已触发':' · 未触发'):'关闭'}}</b></p>
-          <p v-if="timeoutPolicy.extra_seconds">人工延时<b>+{{timeoutPolicy.extra_seconds/60}} 分钟</b></p>
-        </template>
-        <div v-if="live && !offline && cursor===null && !done(current) && timeoutPolicy?.controllable">
-          <p>距当前时限约<b>{{duration(Math.max(0,timeoutPolicy.deadline_seconds*1000-elapsed(current)))}}</b></p>
+        <div v-if="canControl">
+          <p>距当前时限约<b>{{duration(Math.max(0,node.limit.deadline_seconds*1000-elapsed(current)))}}</b></p>
           <div class="segments">
-            <template v-if="timeoutPolicy.profile"><button v-for="m in [5,10]" @click="changeTime(m)">+{{m}} 分钟</button></template>
+            <template v-if="!fixed(node.limit)">
+              <button v-for="m in [5,10]" :disabled="node.limit.max_seconds+m*60>86400||awaitingControl" @click="changeTime(m)">+{{m}} 分钟</button>
+            </template>
             <button @click="changeTime(0)">停止委派</button>
           </div>
-          <small role="status" v-if="controlNotes[current.run]?.extra===timeoutPolicy.extra_seconds">{{controlNotes[current.run].message}}</small>
         </div>
+        <small v-if="controlNote" role="status">{{controlNote}}</small>
+        <div class="run-reason" v-if="failureOf(current)||current.events.at(-1).reason || ['failed','rejected'].includes(current.events.at(-1).kind)">
+          <b>{{current.events.at(-1).kind==='failed'?'未完成原因':current.events.at(-1).kind==='rejected'?'验收未通过原因':'验收说明'}}</b>
+          <div v-if="failureOf(current)">{{failureOf(current).label}}</div>
+          <div v-if="failureOf(current)?.memo">人工补注 · {{failureOf(current).memo}}</div>
+          <div v-if="current.events.at(-1).reason||!failureOf(current)">{{current.events.at(-1).reason || '此轮未记录原因'}}</div>
+        </div>
+        <p>执行耗时<b>{{duration(elapsed(current))}}</b></p>
         <p v-for="k in tokens">{{k[1]}} token<b :title="exactTitle(usage(current)?.[k[0]])">{{num(usage(current)?.[k[0]])}}</b></p>
         <p>运行 ID <code :title="current.run">{{current.run.slice(0,12)}}…</code></p>
       </div>

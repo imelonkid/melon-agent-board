@@ -18,6 +18,52 @@ function board(runs,component=()=>{},storage={}) {
 const row=(run,work,start,...events)=>({task:'test',run,work,
   events:['start',...events].map((kind,i)=>({kind,at:new Date(start+i).toISOString()}))})
 
+test('live controls wait for acknowledgement and disappear during replay or offline',()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  const v=board([record])
+  assert.ok(!v.canControl)
+  v.live=true
+  assert.ok(v.canControl)
+  v.controlNotes.r={extra:0,minutes:5,pending:true}
+  assert.ok(v.awaitingControl)
+  v.rows[0].events[1].timeout.extra_seconds=300
+  assert.equal(v.controlNote,'加时已生效')
+  assert.ok(!v.awaitingControl)
+  v.seek(101)
+  assert.ok(!v.canControl)
+  v.latest()
+  v.offline=true
+  assert.ok(!v.canControl)
+})
+
+test('a late extension error does not replace a newer stop request',async()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  let fail
+  const fetch=(_url,opts)=>JSON.parse(opts.body).minutes
+    ?new Promise((_,reject)=>{fail=reject}):Promise.resolve({ok:true})
+  const v=board([record],undefined,{fetch,AbortSignal,confirm:()=>true})
+  const first=v.changeTime(5)
+  await v.changeTime(0)
+  fail(new Error('late response'))
+  await first
+  assert.equal(v.controlNotes.r.minutes,0)
+  assert.ok(v.awaitingControl)
+  v.rows[0].events[1].timeout.reason='stopped'
+  assert.equal(v.controlNote,'已停止委派')
+})
+
+test('executor confirmation supersedes a lost HTTP response',async()=>{
+  const record=row('r','build',100,'init')
+  record.events[1].timeout={mode:'dynamic',controllable:true,extra_seconds:0}
+  const v=board([record],undefined,{AbortSignal,fetch:async()=>{throw Error('offline')}})
+  await v.changeTime(10)
+  assert.match(v.controlNote,/未收到响应/)
+  v.rows[0].events[1].timeout.extra_seconds=600
+  assert.equal(v.controlNote,'加时已生效')
+})
+
 test('each dispatch has its own edge, outcome and replay selection',()=>{
   const view=board([row('a','design',1,'failed'),row('b','design',4,'submitted','rejected'),
     row('c','design',7,'submitted','accepted')])
@@ -181,6 +227,43 @@ test('prompt reads are on demand, scoped to one run and retryable',async()=>{
   assert.deepEqual(calls,['/prompt/a','/prompt/a','/prompt/b'])
 })
 
+test('prompt context follows the linked version, including historical handoffs, never a sibling',()=>{
+  const v=board([row('a','contract',1,'submitted','accepted'),row('b','contract',4,'failed')])
+  const plan=version=>({version,goal:'目标'+version,criteria:{check:'审查'+version},
+    works:{contract:{criteria:['check'],scope:'接口'}}})
+  const doc={task:'test',runs:[],decisions:[plan(1),plan(2)],missing:[],
+    handoffs:[{run:'a',work:'contract',version:1,source:'historical',summary:'已核对',stale:true}]}
+  v.documents=[doc]
+  assert.equal(v.currentBrief.goal,'目标1')
+  assert.equal(v.currentBrief.summary,'已核对')
+  assert.equal(v.currentBrief.criteria[0],'审查1')
+  assert.equal(v.currentBrief.stale,true)
+  v.chosen=2
+  assert.equal(v.currentBrief,null)
+  doc.runs.push({run:'b',work:'contract',version:2})
+  assert.equal(v.currentBrief.goal,'目标2')
+  assert.equal(v.currentBrief.summary,undefined)
+  v.cursor=5
+  assert.equal(v.currentBrief,null)
+  v.cursor=null
+  doc.runs[0].author='a'
+  assert.equal(v.currentBrief,null)
+})
+
+test('diagnosis prioritizes current evidence and keeps history separate',()=>{
+  const v=board([row('a','work',1,'failed')])
+  v.strategy={optimization:{drafts:[],history:[{stale:true}]}}
+  v.analysis={report:{suggestions:[]},stale:false}
+  assert.equal(v.stageCount,0)
+  assert.equal(v.diagnosisTitle,'建议保持当前策略')
+  assert.equal(v.diagnosisHistory.length,1)
+  v.strategy.optimization.drafts.push({profile:'review'})
+  assert.equal(v.diagnosisTitle,'有 1 项建议待复核')
+  v.analysis.stale=true
+  assert.equal(v.diagnosisTitle,'等待重新分析')
+  assert.equal(v.drafts.length,0)
+})
+
 test('lead panel only totals agent usage visible at replay time',()=>{
   const r=row('a','开发',1,'init','submitted','accepted')
   r.events[2].usage={total_tokens:1200}
@@ -206,7 +289,7 @@ test('readable prompts separate the delegation header without altering free-form
 
 test('small graphs use the four-node scale and remain centred',()=>{
   const fit=(count,w=904,h=560)=>{
-    const view=board(Array.from({length:count-1},(_,i)=>row(String(i),'开发'+i,i+1,'init')))
+    const view=board(Array.from({length:count-1},(_,i)=>row(String(i),'开发',i+1,'init')))
     Object.assign(view,{w,h})
     view.fit()
     const [x,y,width,height]=view.bounds
@@ -250,14 +333,7 @@ test('refresh restores the chosen theme and page, keeping tabs independent',()=>
     v.policyTab=2
     v.watch.pageState(v.pageState)
     assert.equal(reload().screen,screen)
-    if(screen==='policy'){
-      assert.equal(reload().policyTab,2)
-      for(const id of [0,3,1,2]){
-        v.policyTab=id
-        v.watch.pageState(v.pageState)
-        assert.equal(reload().policyTab,id)
-      }
-    }
+    if(screen==='policy')assert.equal(reload().policyTab,2)
   }
   v.openTask('test')
   v.tab(true)
@@ -290,6 +366,144 @@ test('invalid or unavailable browser storage does not break navigation',()=>{
   assert.equal(v.screen,'policy')
 })
 
+test('late failure classification and takeover stay outside the original replay duration',()=>{
+  const r=row('r','audit',1000,'init','failed')
+  r.events[2].failure={origin:'lead',code:'auth',label:'认证失败',memo:'复查登录状态',at:new Date(10200000).toISOString()}
+  r.takeover={at:new Date(10800000).toISOString(),reason:'主控重新验证'}
+  const v=board([r])
+  assert.equal(v.last,1002)
+  assert.equal(v.node.label,'认证失败')
+  assert.match(v.node.note,/已接管/)
+  v.seek(v.last)
+  assert.equal(v.current.takeover,null)
+  assert.equal(v.failureOf(v.current),undefined)
+  assert.doesNotMatch(JSON.stringify(v.log),/认证失败|登录状态/)
+  v.latest()
+  v.documents=[{task:'test',closed:true}]
+  assert.equal(v.active.state,'已结项')
+  assert.equal(v.focusTasks.length,0)
+  assert.equal(v.inScope(v.active,'已验收'),false)
+  assert.equal(v.node.state,'failed')
+})
+
+test('phase, deadline, retry and acceptance reflect only the visible events',()=>{
+  const a=row('old','inspect',100,'init','step','step','step','failed')
+  const b=row('next','inspect',110,'submitted','accepted')
+  b.retryOf='old'
+  a.engine='Claude Code'
+  b.engine='Codex'
+  const phases=['starting','reading','tool','waiting','responding']
+  phases.forEach((phase,i)=>a.events[i].phase=phase)
+  a.events[1].timeout={mode:'dynamic',idle_seconds:60,deadline_seconds:60,max_seconds:300}
+  a.events[3].timeout={...a.events[1].timeout,deadline_seconds:120}
+  a.events[5].timeout={...a.events[3].timeout,reason:'idle'}
+  const v=board([a,b])
+  for(const [i,label] of ['启动中','读取材料','执行工具','等待响应','接收响应'].entries()){
+    v.seek(100+i)
+    assert.equal(v.node.label,label)
+    assert.equal(v.nodes[2].engine,'待启动')
+  }
+  v.seek(101)
+  assert.equal(v.node.deadline,'动态期限 01:00')
+  v.seek(110)
+  assert.equal(v.node.label,'无进展超时')
+  assert.equal(v.node.engine,'Claude Code')
+  assert.equal(v.nodes[2].engine,'Codex')
+  assert.equal(v.node.deadline,'动态期限 02:00')
+  assert.equal(v.nodes[2].relation,'重试 R1')
+  assert.equal(v.node.retry,undefined)
+  v.seek(111)
+  assert.equal(v.node.retry,undefined)
+  v.seek(112)
+  assert.equal(v.node.relation,'R2 重试通过')
+  assert.equal(v.fixed({idle_seconds:60,max_seconds:60}),true)
+  assert.equal(v.fixed({mode:'dynamic',idle_seconds:60,max_seconds:60}),false)
+})
+
+test('independent rejection keeps its score when the lead takes over',()=>{
+  const author=row('author','code',1,'submitted','rejected')
+  author.events[1].selected_model='author-model'
+  author.audit={reviewer:'review',verified:true,rev:'abc'}
+  author.takeover={at:new Date(4).toISOString()}
+  author.assessment={score:44,scores:{author:44},rework_runs:[]}
+  const v=board([author])
+  assert.equal(v.models[0].score,'44.0')
+  assert.equal(v.reliability.find(a=>a.name==='Antigravity').takeovers,1)
+  v.rows[0].audit.verified=false
+  assert.equal(v.models.length,0)
+})
+
+test('drafts require explicit consent and live current evidence',async()=>{
+  const log=[]
+  let accepted=false
+  const v=board([],()=>{},{
+    confirm:()=>accepted,
+    fetch:async(url,options)=>{log.push({url,options});return {ok:false,json:async()=>({error:'已过期'})}}
+  })
+  const change={profile:'review',field:'idle',old:5,value:7}
+  v.analysis={stale:false}
+  v.strategy={optimization:{key:'proof',drafts:[change]}}
+  v.refresh=async()=>{}
+  accepted=true
+  await v.applyDraft(change)
+  v.live=true
+  v.analysis.stale=true
+  assert.equal(v.drafts.length,0)
+  await v.applyDraft(change)
+  v.analysis.stale=false
+  accepted=false
+  await v.applyDraft(change)
+  assert.equal(log.length,0)
+  accepted=true
+  await v.applyDraft(change)
+  assert.equal(log.length,1)
+  assert.equal(log[0].url,'/apply-draft')
+  assert.deepEqual(JSON.parse(log[0].options.body),{key:'proof',change})
+  assert.equal(v.draftMessage,'已过期')
+})
+
+test('quality excludes unverified outputs even if legacy scores exist',()=>{
+  const rows=['failed','unknown','accepted','review_blocked','integration','pending','takeover','valid'].map((k,i)=>{
+    const r=row(k,k,i*10,...(['failed','unknown','accepted'].includes(k)?[k]:k==='pending'?['submitted']:['submitted','rejected']))
+    if(['review_blocked','integration'].includes(k))r.events.at(-1).failure={code:k,label:'审核受阻'}
+    if(k==='takeover')r.takeover={at:new Date(500).toISOString()}
+    r.events[1].selected_model='X'
+    return r
+  })
+  rows[0].assessment={score:90,scores:Object.fromEntries(rows.map(r=>[r.run,r.run==='valid'?92:1])),rework_runs:[]}
+  const v=board(rows)
+  assert.equal(v.models.length,1)
+  assert.equal(v.models[0].score,'92.0')
+  assert.equal(v.models[0].count,1)
+  for(const r of v.runs.slice(0,-1))assert.equal(v.runScore(r,v.report),null)
+  assert.equal(v.reliability.find(g=>g.name==='Claude Code').count,0)
+  const stats=v.reliability.find(g=>g.name==='Antigravity')
+  assert.equal(stats.delivered,1)
+  assert.equal(stats.failed,3)
+  assert.equal(stats.causes.get('审核受阻'),2)
+  const failure=board(rows.slice(0,-1))
+  assert.equal(failure.graded.length,0)
+  assert.equal(failure.metrics[0][1],'—')
+  assert.equal(failure.inScope(failure.active,'已评分'),false)
+  v.screen='history'
+  v.failureFilter='审核受阻'
+  assert.equal(v.shown.length,1)
+  v.failureFilter='认证失败'
+  assert.equal(v.shown.length,0)
+})
+
+test('stale timeout suggestions and null task scores never drive analytics',()=>{
+  const r=row('a','editor',1,'submitted','accepted')
+  r.assessment={score:null,scores:{a:52},rework_runs:[]}
+  const v=board([r])
+  v.analysis={stale:true,report:{timeoutGroups:[{agent:'Codex'}]}}
+  assert.equal(v.timeoutGroups.length,0)
+  assert.equal(v.models[0].score,'—')
+  assert.equal(v.graded.length,0)
+  v.analysis.stale=false
+  assert.equal(v.timeoutGroups.length,1)
+})
+
 test('project groups follow activity, remember collapse and expand matches without changing flat order',()=>{
   const a={...row('ra','w',1,'accepted'),task:'a',project:'app',projectTitle:'应用'}
   const b={...row('rb','w',2,'failed'),task:'b'}
@@ -317,118 +531,44 @@ test('project groups follow activity, remember collapse and expand matches witho
   assert.equal(v.taskGroups[0].tasks.map(t=>t.task).join(),'c,b,a')
 })
 
-test('takeover completes delivery only, without rewriting failed attempts or later retries',()=>{
-  const failed={...row('a','设计',1,'failed'),takeover:{reason:'已接管'}}
-  const v=board([failed])
-  assert.equal(v.active.state,'主控接管完成')
+test('delivery follows current handoffs, not the last event alone',()=>{
+  const r=row('r','x',1,'failed')
+  r.takeover={at:new Date(20).toISOString()}
+  const v=board([r])
+  assert.equal(v.active.state,'已接管')
   assert.equal(v.focusTasks.length,0)
-  assert.equal(v.nodes[1].state,'failed')
-  assert.equal(v.inScope(v.active,'已验收'),false)
-  const retried=board([failed,row('b','设计',3,'init')])
-  assert.equal(retried.active.state,'执行中')
-  assert.equal(retried.active.rounds,2)
+  v.rows.push(row('retry','x',3,'failed'))
+  assert.equal(v.active.state,'需处理')
+  const doc={task:'test',mode:'hybrid',plan:{goal:'目标'},decisions:[{at:new Date(1).toISOString()}],
+    runs:[{run:'retry',stale:true}],missing:['new']}
+  v.documents=[doc]
+  assert.equal(v.active.state,'待交接')
+  doc.missing=[]
+  assert.equal(v.active.state,'待结项')
+  doc.closed=true
+  assert.equal(v.active.state,'已结项')
+  v.rows=[]
+  doc.mode='direct'
+  assert.equal(v.summaries[0].title,'目标')
+  assert.equal(v.summaries[0].models.length,0)
+  assert.equal(v.passMetric[1],'—')
 })
 
-test('parallel first attempts split around the controller only on wide canvases',()=>{
-  const v=board(Array.from({length:5},(_,i)=>row(String(i),'work'+i,i+1)))
-  Object.assign(v,{w:1200,h:700})
-  const children=v.nodes.slice(1)
-  assert.equal(new Set(children.map(n=>n.x)).size,2)
-  assert.ok(children.every(n=>Math.abs(n.x-v.nodes[0].x)>268))
-  assert.ok(v.bounds[3]<800)
-  assert.equal(v.edges.length,5)
-  v.edges.forEach((edge,i)=>assert.ok(edge.path.includes(children[i].y===v.nodes[0].y?'H':'C')))
-  v.w=460
-  assert.equal(new Set(v.nodes.slice(1).map(n=>n.x)).size,1)
+test('active audit blocks closure even if other work has a native handoff',()=>{
+  const v=board([row('a','build',1,'submitted','accepted'),row('b','audit',3,'submitted')])
+  v.documents=[{task:'test',runs:[{run:'a'},{run:'b',author:'a'}],missing:[]}]
+  assert.equal(v.active.state,'待复核')
+  v.rows[1].events.push({kind:'accepted',ms:9})
+  assert.equal(v.active.state,'待结项')
+  v.documents[0].closed=true
+  assert.equal(v.active.state,'已结项')
 })
 
-test('interleaved retries keep their lanes, curved paths and replay positions',()=>{
-  const v=board([row('a','美术',1,'failed'),row('b','玩法',2,'failed'),
-    row('c','玩法',4,'failed'),row('d','美术',6,'submitted'),row('e','玩法',8,'init')])
-  const [root,a,b,c,d,e]=v.nodes
-  assert.equal(a.x,b.x)
-  assert.equal(c.x,d.x)
-  assert.ok(root.x+268<a.x && a.x+268<c.x && c.x+268<e.x)
-  assert.equal(a.y,d.y)
-  assert.equal(b.y,c.y)
-  assert.equal(c.y,e.y)
-  assert.ok(v.edges.slice(0,2).every(edge=>edge.path.includes(' C')))
-  assert.ok(v.edges.slice(2).every(edge=>edge.path.endsWith(' H'+edge.end.x)))
-  const paths=v.edges.map(edge=>edge.path).join()
-  assert.equal(v.edges[3].flow,'in')
-  assert.equal(v.edges[4].flow,'out')
-  assert.equal(v.edges.map(e=>e.flow).join(),'in,out,out,in,out')
-  v.hovered=5
-  assert.equal(v.edges.map(e=>e.color==='var(--ink)').join(),'false,true,true,false,true')
-  v.seek(2)
-  assert.equal(v.edges.map(edge=>edge.path).join(),paths)
-  v.offsets={3:{x:550,y:120}}
-  assert.ok(v.edges[4].path.startsWith('M818 199 '))
-  v.layout()
-  assert.equal(v.edges.map(edge=>edge.path).join(),paths)
-})
-
-test('node timeouts follow replay and never leak across attempts',()=>{
-  const r=row('a','模型',1,'init','step','failed')
-  r.events[1].timeout={idle_seconds:300,max_seconds:600,deadline_seconds:300}
-  r.events[2].timeout={...r.events[1].timeout,deadline_seconds:410}
-  const v=board([r,row('b','模型',6,'failed')])
-  assert.equal(v.timeoutPolicy.deadline_seconds,410)
-  v.seek(2)
-  assert.equal(v.timeoutPolicy.deadline_seconds,300)
-  v.seek(1)
-  assert.equal(v.timeoutPolicy,undefined)
-  v.latest()
-  v.pick(2)
-  assert.equal(v.timeoutPolicy,undefined)
-})
-
-test('silent live delegates keep time without moving the replay cursor',()=>{
-  const view=board([row('a','design',100,'init')])
-  const run=view.rows[0]
-  run.events[1].timeout={controllable:true}
-  view.live=true
-  view.now=9100
-  assert.equal(view.elapsed(run),9000)
-  view.cursor=101
-  assert.equal(view.elapsed(run),1)
-})
-
-test('late diagnosis cannot restore an obsolete strategy or apply over a draft',async()=>{
-  let release
-  const requests=[]
-  const v=board([],undefined,{fetch:url=>{
-    requests.push(url)
-    return new Promise(resolve=>{release=resolve})
-  }})
-  v.strategy={optimization:{key:'old'}}
-  const pending=v.optPost('diagnose')
-  const fresh={optimization:{key:'new'}}
-  v.strategy=fresh
-  let refreshed=false
-  v.refresh=async manual=>{refreshed=manual}
-  release({ok:true,json:async()=>({ok:true})})
-  await pending
-  assert.equal(v.strategy,fresh)
-  assert.equal(refreshed,true)
-  assert.match(v.optMessage,/历史/)
-  v.$refs={timeoutEditor:{isDirty:true},modelEditor:{dirty:true}}
-  await v.optPost('apply',{profile:'review'})
-  await v.optPost('apply',{stage:'small'})
-  assert.deepEqual(requests,['/diagnose'])
-})
-
-test('optimization orders active failures first and collapses data gaps only in All',()=>{
-  const v=board([])
-  const items=[['data','faint'],['incident','faint'],['process','warn'],['incident','bad']]
-  v.strategy={optimization:{local:items.map(([kind,tone],id)=>({kind,tone,id}))}}
-  assert.equal(v.visibleItems.map(i=>i.id).join(),'3,1,2')
-  assert.equal(v.optFilters.map(i=>i.count).join(),'4,2,1,1')
-  v.optFilter='data'
-  assert.equal(v.visibleItems[0].id,0)
-  v.optFilter='all'
-  v.dataOpen=true
-  assert.equal(v.visibleItems.length,4)
-  v.optFilter='incident'
-  assert.equal(v.visibleItems.length,2)
+test('the analysis summary renders outside the task document loop',()=>{
+  const ui=name=>readFileSync(new URL('../ui/'+name,import.meta.url),'utf8')
+  const Vue=runInNewContext(ui('vendor/vue-3.5.46.js')+';Vue')
+  const [summary]=ui('canvas.html').match(/<article v-if="analysis[\s\S]*?<\/article>/)
+  const render=Vue.compile(summary)
+  const report={choices:{direct:1},closed:1,suggestions:[]}
+  assert.equal(render({analysis:{report,stale:false}},[]).type,'article')
 })

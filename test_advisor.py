@@ -1,175 +1,191 @@
+"""Synthetic trials only. Never contact a provider or read the user's policy."""
 import json
-import os
-import threading
-import subprocess
-from http.client import HTTPConnection
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch, Mock
 
-import advisor
 import board
 import routing
-from policy_store import load_policy
-from strategy import save_review
+from analytics import advisor, worker
+from scoring import rankings
+from test_scoring import timed
 
 
-class AdvisorTest(unittest.TestCase):
+def matches():
+    runs = []
+    for n in range(3):
+        for model in ("high", "medium"):
+            events = [dict(kind="submitted", selected_model="Gemini Neon ("+model+")"),
+                      dict(kind="accepted")]
+            runs.append(dict(task="private-"+str(n), run=model, work="check", events=events,
+                             assessment=dict(category="secret", scores={"high":91, "medium":80}),
+                             route=dict(stage="review"),
+                             resolution=dict(capability="files", observed="gemini-4-neon-"+model)))
+    return runs
+
+
+class AdvisorTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        path = Path(temp.name)/"events.db"
-        self.db_path = path
-        home = patch.dict(os.environ, CODEX_HOME=temp.name)
-        home.start()
-        self.addCleanup(home.stop)
-        folder = path.parent/"skills/antigravity-delegate/scripts"
-        folder.mkdir(parents=True)
-        (folder.parent/"SKILL.md").write_text("test")
-        presets = dict.fromkeys(routing.LABELS,"gemini-test")
-        (folder/"delegate.py").write_text(f"STAGE_MODELS = {presets!r}")
-        self.path = board.policy_path(path)
-        self.db = board.connect(path)
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.path = Path(root.name) / "board.db"
+        self.db = board.connect(self.path)
         self.addCleanup(self.db.close)
-        self.enter_catalog = patch.object(routing,"CATALOG",dict(codex=[],agy=["gemini-test"],
-                                claude=["qwen3.8-flash","qwen4-max","deepseek-v4-pro"]))
-        self.enter_catalog.start()
-        self.addCleanup(self.enter_catalog.stop)
-        self.runs = []
+        self.best = "agy/gemini-4-neon-high"
+        self.current = "agy/gemini-4-neon-medium"
+        self.state = dict(evidence="current", models=dict(
+            routes={"review":self.current}, version=1, options={"review":[self.best, self.current]}),
+            timeouts=dict(version=2, profiles=dict(review=dict(idle=5, limit=10, grace=0))))
+        self.rows = matches()
+        self.refresh()
 
-    def state(self):
-        return board.board_strategy(self.db,self.runs)
+    def refresh(self):
+        self.analysis = dict(stale=False, revision=0,
+                             report=dict(worker.metrics(self.rows, []), algorithmVersion=worker.REPORT_VERSION))
+        opt = advisor.advice(self.db, self.state, self.analysis)
+        self.state["optimization"] = opt
+        return opt
 
-    def populate(self):
-        for i in range(5):
-            key = "hidden-task"+str(i)
-            event = dict(kind="failed" if i<2 else "accepted", selected_model="gemini-test",
-                         timeout=dict(profile="implement", version=0, reason="idle" if i<2 else ""))
-            self.runs.append(dict(task=key, work="dev", run=key, events=[event],
-                                  assessment=dict(category="hidden-category",scores={key:77},rework_runs=[])))
+    def test_display_only_unsupported_capability_roles_ties_and_stage(self):
+        for key, value in (("capability", "text"), ("observed", None)):
+            rows = matches()
+            for r in rows[::2]:
+                r["resolution"][key] = value
+            self.assertFalse(worker.metrics(rows, [])["suggestions"])
+        for mode in ("review", "stage", "tie", "role"):
+            rows = matches()
+            for r in (rows if mode == "tie" else rows[::2]):
+                if mode == "review":
+                    r["reviews"] = "some-run"
+                elif mode == "stage":
+                    r["route"] = {}
+                elif mode == "role":
+                    r["role"] = "architect"
+                else:
+                    r["assessment"]["scores"]["high"] = 80
+            self.assertFalse(worker.metrics(rows, [])["suggestions"])
+            self.assertTrue(all(r["eligible"] for r in rankings(rows)))
 
-    def test_empty(self):
-        state = self.state()
-        self.assertEqual(state["optimization"]["local"],[])
-        with self.assertRaises(ValueError):
-            advisor.diagnose(self.db,[],state)
+    def test_current_draft_requires_policy_and_version_and_evidence(self):
+        opt = self.state["optimization"]
+        change, = opt["drafts"]
+        self.assertEqual((change["old"], change["value"]), (self.current, self.best))
+        body = dict(key=opt["key"], change=change)
+        def apply(data):
+            return advisor.apply_draft(self.db, self.state, self.analysis, self.path, data)
+        with patch.object(routing, "save", create=True) as save:
+            for data in (None, {}, dict(body, key="old"), dict(body, change=dict(change,stage="design"))):
+                with self.assertRaises(RuntimeError):
+                    apply(data)
+            self.state["models"]["version"] = 2
+            with self.assertRaises(RuntimeError):
+                apply(body)
+            self.state["models"]["version"] = 1
+            self.state["models"]["options"]["review"] = []
+            with self.assertRaises(RuntimeError):
+                apply(body)
+            self.state["models"]["options"]["review"].append(self.best)
+            save.assert_not_called()
+            self.assertTrue(apply(body)["saved"])
+            self.assertEqual(save.call_args.args[-1], {"review":self.best})
+            board.append(self.db, ("new","work","x"), "start")
+            with self.assertRaises(RuntimeError):
+                apply(body)
+            save.assert_called_once()
 
-    def test_stopped_and_unknown_are_not_successes(self):
-        self.populate()
-        self.runs[0]["events"][0]["timeout"]["reason"]="stopped"
-        del self.runs[1]["events"][0]["timeout"]
-        self.assertEqual(len(advisor.observations(self.runs)),3)
-        self.assertFalse(any("change" in row for row in self.state()["optimization"]["local"]))
+    def test_diagnose_anonymous_and_rejects_out_of_scope(self):
+        frame = dict(strategy=self.state, analysis=self.analysis, runs=self.rows)
+        model = "qwen3.8-flash"
+        data = advisor.packet(self.analysis, self.state["optimization"]["drafts"], model)
+        self.assertNotIn("private", json.dumps(data))
+        self.assertNotIn("secret", json.dumps(data))
+        self.assertFalse(advisor.packet(self.analysis, [], model)["allowed"])
+        with patch.object(advisor, "explain", return_value=dict(reason="修改", routes={"design":self.best})):
+            with self.assertRaises(ValueError):
+                advisor.diagnose(self.db, model, lambda:frame)
+        self.assertFalse(self.refresh()["history"])
+        msg = json.dumps(dict(reason="复查", routes={"review":self.best}))
+        output = json.dumps(dict(event="result", status="SUCCESS", response=msg))
+        with patch.object(advisor.subprocess, "run", return_value=Mock(returncode=0, stdout=output)) as call:
+            advisor.diagnose(self.db, model, lambda:frame)
+            self.assertNotIn("secret", call.call_args.kwargs["input"])
+            self.assertIn("--engine", call.call_args.args[0])
+        self.assertFalse(self.refresh()["history"][0]["stale"])
+        self.state["timeouts"]["version"] += 1
+        self.assertTrue(self.refresh()["history"][0]["stale"])
+        self.assertEqual(board.history(self.db), [])
 
-    def test_confirmed_once(self):
-        self.populate()
-        state=self.state()
-        c=state["optimization"]["local"][0]["change"]
-        with self.assertRaises(RuntimeError):
-            advisor.apply_change(self.path,state,dict(c,value=123))
-        self.assertFalse(self.path.exists())
-        advisor.apply_change(self.path,state,c)
-        self.assertEqual(load_policy(self.path)["profiles"]["implement"]["idle"],12)
-        with self.assertRaises(RuntimeError):
-            advisor.apply_change(self.path,self.state(),c)
-        self.assertEqual(self.state()["optimization"]["stats"]["effects"][1]["before"]["timeouts"],2)
+    def test_timeout_groups_mixed_manual_and_version_impact(self):
+        self.rows = [timed("a","idle"), timed("b","idle"), timed("c",stage="design")]
+        self.assertFalse(self.refresh()["drafts"])
+        self.rows[-1] = timed("c", extra_seconds=300)
+        self.assertFalse(self.refresh()["drafts"])
+        self.rows[-1] = timed("c")
+        draft, = self.refresh()["drafts"]
+        self.assertEqual((draft["old"], draft["value"]), (5,7))
+        self.assertIn("architecture", draft["stages"])
+        self.state["timeouts"]["profiles"]["review"]["limit"] = 12
+        self.assertFalse(self.refresh()["drafts"])
+        self.rows += [timed("a", version=1), timed("b",version=1)]
+        def effect():
+            self.refresh()
+            return self.analysis["report"]["timeoutGroups"][0].get("impact")
+        self.assertIsNone(effect()["delta"])
+        self.rows.append(timed("c",version=1))
+        self.assertEqual(effect()["delta"], 66.7)
+        self.rows.append(timed("d", version=1, idle_seconds=200))
+        self.assertIsNone(effect())
 
-    def test_anonymous_diagnosis_and_stale_history(self):
-        self.populate()
-        state=self.state()
-        self.assertEqual(state["optimization"]["added"],5)
-        answer=json.dumps(dict(routes={},reason="保留分工"))
-        reply=Mock(returncode=0,stdout=json.dumps(dict(response=answer)))
-        with patch("routing.subprocess.run",return_value=reply) as call:
-            advisor.diagnose(self.db,self.runs,state)
-        prompt=call.call_args.kwargs["input"]
-        self.assertNotIn("hidden-",prompt)
-        self.assertIn("reworked",prompt)
-        self.assertFalse(self.path.exists())
-        opt=self.state()["optimization"]
-        self.assertEqual(opt["added"],0)
-        self.assertFalse(opt["reports"][0]["stale"])
-        save_review(self.db,self.runs,dict(evidence=state["evidence"],items=[
-            dict(title="复查",reason="原因",action="动作",tasks=["hidden-task0"])]))
-        self.runs.pop()
-        reports=self.state()["optimization"]["reports"]
-        self.assertEqual(len(reports),2)
-        self.assertTrue(all(r["stale"] for r in reports))
+    def test_legacy_snapshot_projection_keeps_all_28_reports(self):
+        for n in range(28):
+            task = "legacy-" + str(n)
+            # 78 real submissions in 27 tasks and 14 failures across the snapshot.
+            deliveries = 0 if n == 0 else 2 if n <= 3 else 3
+            scores = {}
+            for i in range(deliveries + (n < 14)):
+                run = task + "-" + str(i)
+                key = task, "work", run
+                scores[run] = 80
+                if i < deliveries:
+                    board.append(self.db, key, "submitted", selected_model="A" if n % 2 else "B")
+                    board.review(self.db, run, "accepted")
+                else:
+                    board.append(self.db, key, "failed", selected_model="A")
+            old = dict(category="test", version=1, score=77, scores=scores,
+                       parts=dict(quality=80, speed=90, rework=75), rework_runs=[])
+            with self.db:
+                self.db.execute("INSERT INTO assessments SELECT ?,MAX(seq),? FROM events WHERE task=?",
+                                (task, json.dumps(old), task))
+        raw = list(self.db.execute("SELECT * FROM assessments"))
+        runs = board.history(self.db)
+        self.assertEqual(len(runs), 92)
+        reports = [r["assessment"] for r in runs if "assessment" in r]
+        self.assertEqual(len(reports), 28)
+        self.assertEqual(sum(len(r["scores"]) for r in reports), 78)
+        self.assertEqual(sum(r["score"] is not None for r in reports), 27)
+        self.assertTrue(all(r["originalScore"] == 77 for r in reports))
+        worker.refresh(self.db, board.history)
+        self.assertFalse(worker.latest(self.db)["report"]["suggestions"])
+        self.assertEqual(raw, list(self.db.execute("SELECT * FROM assessments")))
 
-    def test_only_comparable_models_can_be_applied(self):
-        self.populate()
-        candidate="claude/deepseek-v4-pro"
-        def request():
-            state=self.state()
-            result=dict(routes=dict(state["models"]["routes"],small=candidate),reason="模型复核")
-            with patch("routing.suggest",return_value=result):
-                advisor.diagnose(self.db,self.runs,state)
-            return self.state()["optimization"]["reports"][0]["changes"]
-        self.assertEqual(request(),[])
-        for i in range(6):
-            key=str(i)
-            model="qwen4-max" if i<3 else "deepseek-v4-pro"
-            self.runs.append(dict(task=key,run=key,work="test",engine="Claude Code",
-                                   events=[dict(kind="accepted",selected_model=model)],
-                                   assessment=dict(category="test",scores={key:90})))
-        c,=request()
-        self.assertEqual(c["stage"],"small")
-        advisor.apply_change(self.path,self.state(),c)
-        self.assertEqual(self.state()["models"]["routes"]["small"],candidate)
-        self.assertTrue(self.state()["optimization"]["reports"][0]["stale"])
-
-    def test_old_incidents_do_not_stay_urgent(self):
-        def read_tone():
-            return next(item["tone"] for item in self.state()["optimization"]["local"]
-                        if "读取" in item["metric"])
-        run = dict(task="a",work="x",run="1",events=[dict(kind="failed",reason="文件读取失败")])
-        self.runs.append(run)
-        self.assertEqual(read_tone(),"bad")
-        run["takeover"] = {"reason":"接管"}
-        self.assertEqual(read_tone(),"warn")
-        del run["takeover"]
-        self.runs.append(dict(run,run="2",events=[dict(kind="accepted")]))
-        self.assertEqual(read_tone(),"warn")
-
-    def test_diagnose_http_status_and_recovery(self):
-        board.append(self.db,("task","work","r"),"accepted")
-        board.evaluate(self.db,"task",dict(category="private",strategy="test",reason="test",
-                      scores={"r":92},quality=92,speed=90,rework_runs=[]))
-        self.runs=board.history(self.db)
-        key=self.state()["optimization"]["key"]
-        server=board.ThreadingHTTPServer(("127.0.0.1",0),board.Handler)
-        server.path=self.db_path
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever,daemon=True).start()
-        self.addCleanup(server.shutdown)
-
-        def post(body):
-            conn=HTTPConnection(*server.server_address,timeout=5)
-            try:
-                conn.request("POST","/diagnose",json.dumps(body),
-                             {"Origin":f"http://127.0.0.1:{server.server_port}",
-                              "Content-Type":"application/json","X-Board-Action":"1"})
-                res=conn.getresponse()
-                data=json.loads(res.read())
-                self.assertNotIn("sensitive",str(data))
-                return res.status
-            finally:
-                conn.close()
-
-        self.assertEqual(post([]),400)
-        self.assertEqual(post({"key":"stale"}),409)
-        def reply(text):
-            return Mock(returncode=0,stdout=json.dumps(dict(response=text,status="SUCCESS")))
-        with patch("routing.subprocess.run",side_effect=[
-                reply("sensitive"),reply('{"routes":{"small":"claude/auto"},"reason":"test"}'),
-                subprocess.TimeoutExpired("cli",160),
-                reply('```JSON\n{"reason":"建议一\n建议二"}\n```')]):
-            for status in (502,502,504):
-                self.assertEqual(post({"key":key}),status)
-                self.assertFalse(self.state()["optimization"]["reports"])
-            self.assertEqual(post({"key":key}),200)
-        opt=self.state()["optimization"]
-        self.assertEqual(opt["reports"][0]["reason"],"建议一\n建议二")
-        self.assertFalse(opt["reports"][0]["stale"])
-        self.assertFalse(self.path.exists())
+    def test_takeover_after_independent_rejection_and_original_score(self):
+        for work, run in (("patch","a"),("patch-cr","r")):
+            board.append(self.db, ("t",work,run), "submitted")
+        board.review(self.db, "r", "accepted")
+        board.review(self.db, "a", "rejected")
+        board.takeover(self.db, "a", "已接管")
+        with self.db:
+            self.db.execute("INSERT INTO code_reviews(author,reviewer,rev,verdict) VALUES('a','r','abc','blocked')")
+        summary = board.evaluate(self.db, "t", dict(category="test", strategy="check", reason="ok",
+            quality=70, speed=90, scores={"r":99,"a":42}, rework_runs=[]))
+        runs = board.history(self.db)
+        record = runs[0]["assessment"]
+        self.assertEqual(record["scores"], {"r":99,"a":42})
+        self.assertEqual(record["originalScore"], summary["score"])
+        with self.db:
+            self.db.execute("UPDATE code_reviews SET rev=NULL")
+        record = board.history(self.db)[0]["assessment"]
+        self.assertEqual(record["scores"], {"r":99})
+        self.assertIn("接管", record["excluded"]["a"])
+        self.assertEqual(summary, json.loads(self.db.execute("SELECT report FROM assessments").fetchone()[0]))

@@ -2,7 +2,13 @@
 
 ## 责任与接入
 
-宿主选择任务和分工别名，调用 `board.py run TASK WORK --cwd DIR --stage STAGE`。看板自动定位已安装的 delegate.py。普通任务启动一次执行器，受控编码按作者与审核者分别登记轮次。兼容旧命令时，显式传入脚本路径仍然只转发参数，不会自动写回补丁。委派脚本负责权限模式、会话匹配、必读文件、工具完成检查及退出。观察器默认仅消费其逐行 JSON，不解析宿主私有记录。主控收到原始 stdout，在原环境核实材料后按 run ID 显式调用 review。该动作是本机操作者声明，没有独立身份认证。
+宿主用 `task plan` 登记决策后，选择任务和分工别名，调用 `board.py run TASK WORK --cwd DIR --stage STAGE`。看板选择内置执行器。普通任务启动一次执行器，受控编码按作者与审核者分别登记轮次。兼容旧命令时，显式传入脚本路径仍然只转发参数，不会自动写回补丁。委派脚本负责权限模式、会话匹配、必读文件、工具完成检查及退出。观察器默认仅消费其逐行 JSON，不解析宿主私有记录。主控收到原始 stdout，在原环境核实材料后按 run ID 显式调用 review。该动作是本机操作者声明，没有独立身份认证。
+
+## 分工与业务事件
+
+计划、交接、结项及分析报告使用独立表。登记过计划的任务在启动事务内记录 run 与计划版本的关联。拒绝直做、受阻、已关闭及未列入计划的分工。采集库打不开时不启动进程。显式旧脚本仍走原协议。Codex 的 run_routes 保存可核实的请求模型和线程标识，selected_model 缺失时不参与模型排名。
+
+内置派发在启动事务中写入 `run_resolutions`，按 run 保存计划负责人、计划模型、执行端、请求模型、阶段、能力需求、模型策略版本和选择原因。独立 Codex 子会话使用显式模型，策略版本为空。Antigravity 初始化成功后补记 observed 通道模型。缺少通道回报时，不以请求值推断实际模型。超时档位和版本另见本轮 timeout 事件。
 
 ## 本地记录
 
@@ -21,8 +27,8 @@
 | start | 准备启动子进程 |
 | init / step | 收到 init / step_update。步骤记录不代表工具成功 |
 | submitted | 已初始化，脚本 result 同时为 SUCCESS、exit_code 0、待复核，且进程正常退出 |
-| failed | 进程非零、明确 error 或 result 未通过 |
-| unknown | 启动异常或正常退出但缺失结果 |
+| failed | 启动异常、进程非零、明确 error 或 result 未通过 |
+| unknown | 正常退出但缺失结果 |
 | accepted / rejected | 对 submitted 显式验收，只可写一次。再次执行创建新 run |
 
 可选字段 `selected_model` 仅记录 CLI 向后端提交的模型标签。它随该轮 submitted / failed 事件写入 model_choices 表，以 seq 关联。回放仅在该事件后展示。旧版、缺失或冲突时显示未记录，不使用默认配置补全。服务端实际路由未核实。
@@ -72,3 +78,11 @@ python3 board.py title foldfall-level-02-polish 逆时钟塔优化 gameplay 跳�
 ### 单轮时限
 
 新委派脚本在 init、step_update 和 result 附带 timeout。idle_seconds 为无有效进展时限，max_seconds 为本轮硬上限，deadline_seconds 为截至该事件的相对截止秒数（从本轮启动起算，向上取整）。三者相等时为固定时限。超时原因 reason 可为 idle 或 limit。新增 timeout_update 以 step 入库，保留 profile、version、grace_seconds、grace_used、extra_seconds、controllable；人工停止的 reason 为 stopped。看板按事件序号写入 event_timeouts。历史回放只读取游标以前的记录，未上报时不按实际耗时反推。
+
+## 进度与故障
+
+event_diagnostics 按 seq 追加阶段和分类。阶段 starting、reading、tool、waiting、responding 对应已观察到的动作。等待响应不能证明模型正在推理。timeout.mode 区分 fixed 与 dynamic。有效进展可延长静默窗口，宽限最多一次，总上限只能由明确的人工加时提高，人工加时后的总时限不得超过 24 小时。
+
+失败优先以时限控制的 idle、limit、stopped 分类，再使用执行端的白名单错误码。协议、认证、权限、启动、模型不符、缺失证据和执行异常单独统计。审核受阻与写回失败保留 rejected 事件及受阻原因，排除作者质量分。审核者交付了匹配版本和依据的有效否决时，审核轮通过，补丁轮否决且不写回。未知原因不猜测。经核实后可用 `python3 board.py classify RUN_ID protocol --reason "脱敏依据"` 为未知失败追加一次人工分类，旧事件和原因保留，已明确分类不可覆盖。
+
+同一任务、同一计划版本、同一分工在失败或否决后重新启动，且原轮次未接管时，以 retryOf 关联前一轮。并行运行、跨版本或之后才到达的旧轮次结论不建立关联。重试通过保留原失败。

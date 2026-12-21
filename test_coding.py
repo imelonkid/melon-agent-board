@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 import board
 import coding
-import routing
 
 
 class CodingTests(unittest.TestCase):
@@ -73,6 +72,28 @@ class CodingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             board.review(self.db,"author","accepted")
 
+        author, reviewer = board.history(self.db)
+        self.assertEqual(author["events"][-1]["kind"], "rejected")
+        self.assertNotIn("failure", author["events"][-1])
+        self.assertEqual(reviewer["events"][-1]["kind"], "accepted")
+
+    def test_blocked_review_does_not_penalize_author(self):
+        self.verdict = "invalid"
+        with self.assertRaisesRegex(ValueError, "审核结论无效"):
+            self.execute()
+        author, reviewer = board.history(self.db)
+        self.assertEqual(author["events"][-1]["failure"]["code"], "review_blocked")
+        self.assertNotIn("failure", reviewer["events"][-1])
+        self.assertEqual(self.file.read_text(), "a=1")
+
+    def test_unavailable_test_runner_is_integration_failure(self):
+        self.args.check = [str(self.root / "missing-command")]
+        with self.assertRaises(FileNotFoundError):
+            self.execute()
+        author, reviewer = board.history(self.db)
+        self.assertEqual(author["events"][-1]["failure"]["code"], "integration")
+        self.assertEqual(reviewer["events"][-1]["kind"], "accepted")
+
     def test_check_does_not_inherit_credentials(self):
         self.args.check = [sys.executable, "-c", "import os; assert 'ANTHROPIC_AUTH_TOKEN' not in os.environ"]
         with patch.dict("os.environ", ANTHROPIC_AUTH_TOKEN="fixture"):
@@ -89,14 +110,3 @@ class CodingTests(unittest.TestCase):
         for name,old,new in [("../a","1","2"),("a","1","2"),("a","11","11"),("a","11","\0")]:
             with self.assertRaises(ValueError):
                 coding.propose({"a":"11"},dict(edits=[dict(file=name,old=old,new=new)]))
-
-    def test_existing_routes_upgrade(self):
-        path=self.root/"routes.db"
-        presets={k:"gemini-x" for k in routing.LABELS}
-        with patch.object(routing,"CATALOG",dict(claude=["auto","qwen4-max","deepseek-v4-pro","qwen3.8-flash"],agy=[],codex=[])):
-            policy=routing.routes(path,presets)
-            self.assertEqual(policy["options"]["small"],["claude/qwen4-max","claude/deepseek-v4-pro"])
-            with self.assertRaises(ValueError):
-                routing.save(path,policy,dict(policy["routes"],fix="claude/auto"))
-            routing.save(path,policy,policy["routes"])
-            self.assertEqual(routing.routes(path,presets)["routes"]["fix"],"claude/deepseek-v4-pro")

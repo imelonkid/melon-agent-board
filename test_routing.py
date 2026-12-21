@@ -1,8 +1,7 @@
-import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 
 import routing
 from scoring import rankings
@@ -35,16 +34,15 @@ class RoutingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             routing.validate(self.policy,dict(self.policy["routes"],review="claude/wan3.0-video"))
 
-    def test_suggestion_never_saves(self):
-        answer = dict(routes=dict(review="claude/qwen3.8-flash"),reason="独立审查")
-        mock = Mock(returncode=0,stdout=json.dumps(dict(response=json.dumps(answer))))
-        with patch("routing.subprocess.run", return_value=mock) as call:
-            result = routing.suggest(self.policy,[dict(eligible=False,category="private")])
-        self.assertNotIn("private",call.call_args.kwargs["input"])
-        self.assertEqual(result["routes"]["review"],"claude/qwen3.8-flash")
-        self.assertFalse(self.path.exists())
+    def test_changed_defaults_still_inherited(self):
+        routing.save(self.path, self.policy, dict(self.policy["routes"], review="claude/qwen3.8-flash"))
+        current = routing.routes(self.path, dict(self.presets, design="new-design"))
+        self.assertEqual(current["routes"]["design"], "agy/new-design")
+        self.assertEqual(current["routes"]["review"], "claude/qwen3.8-flash")
+        routing.save(self.path, current, current["defaults"])
+        self.assertEqual(routing.routes(self.path)["version"], 2)
 
     def test_distinct_worker(self):
-        r = dict(task="a",run="r",assessment=dict(scores={"r":95},category="test"),events=[dict(selected_model="auto")])
+        r = dict(task="a",run="r",assessment=dict(scores={"r":95},category="test"),events=[dict(kind="submitted",selected_model="auto"),dict(kind="accepted")])
         scores = rankings([r, dict(r, engine="Claude Code")])
         self.assertEqual({s["agent"] for s in scores},{"Claude Code","Antigravity"})

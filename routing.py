@@ -1,24 +1,33 @@
-"""Local model choices. Only explicit saves change dispatch."""
+"""Trusted entry points bundled with this checkout. No discovery inside target projects."""
 import json
-import os
 import re
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import threading
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-FLAGSHIPS = {"qwen4-max", "deepseek-v4-pro"}
+from delegation.policy import PATCH_MODELS, STAGE_MODELS, READ_ONLY_STAGES
+
+ROOT = Path(__file__).resolve().parent / "delegation"
+FLAGSHIPS = set(PATCH_MODELS.values())
 PATCHES = {"small":"小型编码","unit":"单元测试","fix":"局部修复"}
+ENGINES = {"agy": "Antigravity", "claude": "Claude Code", "codex": "Codex"}
+SCRIPTS = {"agy": ROOT / "delegate.py", "claude": ROOT / "delegate.py",
+           "codex": ROOT / "adapters/codex/run.py"}
+
+
+def delegate_script(engine="agy"):
+    return SCRIPTS[engine]
+
+
 LABELS = dict(product="产品规划", prototype="原型设计", design="技术方案", architecture="架构设计",
               implement="常规编码", complex="复杂实现", maintenance="日常维护", review="独立审查",
               rework="返工修复", escalate="疑难诊断", takeover="疑难接管", acceptance="产品验收", **PATCHES)
 LEAD = {"product", "prototype", "takeover", "acceptance"}
 CATALOG = dict(agy=[], codex=[], claude=[], errors={}, at=None, codexAt=None)
-SUGGEST_LOCK = threading.Lock()
 
 
 def codex_models():
@@ -66,10 +75,10 @@ def sync():
         threading.Event().wait(6*3600)
 
 
-def routes(path, presets):
+def routes(path, presets=STAGE_MODELS):
     models = CATALOG
     defaults = {k:"codex/current" if k in LEAD else "agy/"+presets[k] for k in LABELS if k not in PATCHES}
-    defaults.update({k:"claude/"+("deepseek-v4-pro" if k=="fix" else "qwen4-max") for k in PATCHES})
+    defaults.update({k:"claude/"+PATCH_MODELS[k] for k in PATCHES})
     options = {}
     for k in LABELS:
         if k in PATCHES:
@@ -77,109 +86,71 @@ def routes(path, presets):
             continue
         options[k] = (["codex/current"] + ["codex/"+v for v in models["codex"]] if k in LEAD
                       else ["agy/"+v for v in models["agy"]])
-        if k in ("review", "escalate", "design", "architecture"):
+        if k in READ_ONLY_STAGES:
             options[k] += ["claude/"+v for v in models["claude"]]
     history = []
-    if path.exists():
+    if path and path.exists():
         with closing(sqlite3.connect(path)) as db:
             history = [dict(version=v,routes={**defaults, **json.loads(r)}) for v,r in
                        db.execute("SELECT version,routes FROM model_versions ORDER BY version DESC")]
     history.append(dict(version=0,routes=defaults))
-    return dict(**history[0],history=history,labels=LABELS,options=options,catalog=models)
+    return dict(**history[0],defaults=defaults,lead=sorted(LEAD),history=history,labels=LABELS,options=options,catalog=models)
 
 
 def validate(policy, values):
     if not isinstance(values,dict) or values.keys()!=LABELS.keys():
         raise ValueError("阶段不完整")
     for k,v in values.items():
-        if v != policy["routes"][k] and v not in policy["options"][k]:
+        if v != policy["routes"][k] and v != policy["defaults"][k] and v not in policy["options"][k]:
             raise ValueError(f"{LABELS[k]}的模型不在当前可选目录内")
 
 
 def save(path, policy, values):
     validate(policy, values)
+    overrides = {k:v for k,v in values.items() if v != policy["defaults"][k]}
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS model_versions(version INTEGER PRIMARY KEY,routes TEXT NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT coalesce(max(version),0) FROM model_versions").fetchone()[0]!=policy["version"]:
             raise RuntimeError("策略版本已变化，请刷新")
-        db.execute("INSERT INTO model_versions(routes) VALUES(?)",(json.dumps(values),))
+        db.execute("INSERT INTO model_versions(routes) VALUES(?)",(json.dumps(overrides),))
 
 
-class SuggestionError(Exception):
-    """Sanitized upstream error exposed by the local HTTP handler."""
-    def __init__(self, message, status=502):
-        super().__init__(message)
-        self.status = status
+def preflight(command, path):
+    """Use the adapter's parser and freeze the selection before opening a child process."""
+    start = 2 if command[1] == "-B" else 1
+    argv = command[start+1:]
+    if command[start] == str(delegate_script("codex")):
+        from delegation.adapters.codex.run import request
+        args, _ = request(argv)
+        return command, dict(engine="codex", model=args.model, stage=args.stage, version=None,
+                             reason="显式 Codex 子会话", capability="text")
+    from delegation.delegate import make_parser, ADAPTERS
+    from delegation.policy import resolve
+    parser = make_parser()
+    args = parser.parse_args(argv)
+    args.cwd = args.cwd.expanduser().resolve()
+    implicit = not (args.engine or args.conversation or args.model)
+    resolve(args, parser, ADAPTERS, model_path=path.with_suffix(".routes.db"))
+    if args.requested_model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}", args.requested_model):
+        raise ValueError("请提供模型标识，不支持路径或自由文本")
+    if implicit:
+        command = [*command, "--engine", args.engine]
+        if args.requested_model:
+            command += ["--model", args.requested_model]
+    capability = "patch" if args.stage in PATCHES else (
+        "files" if args.edit or args.require_tool or args.require_read else "text")
+    return command, dict(engine=args.engine, model=args.requested_model, stage=args.stage,
+                         reason=args.route_reason, version=args.route_version, capability=capability)
 
 
-def read_suggestion(proc, policy):
-    from diagnosis import parse_suggestion
-    try:
-        event = json.loads(proc.stdout.strip().splitlines()[-1])
-    except (IndexError, json.JSONDecodeError):
-        raise SuggestionError("未收到千问委派结果，请检查本机 Claude Code。") from None
-    if not isinstance(event,dict):
-        raise SuggestionError("千问委派结果格式异常。")
-    if (event.get("timeout") or {}).get("reason") in ("idle","limit"):
-        raise SuggestionError("千问诊断超时，请稍后重试。",504)
-    if proc.returncode or event.get("status","SUCCESS")!="SUCCESS":
-        raise SuggestionError("千问请求未完成，请检查 Claude Code 与订阅环境。")
-    try:
-        result = parse_suggestion(event.get("response"))
-        values = {**policy["routes"],**result["routes"]}
-        validate(policy,values)
-    except ValueError as exc:
-        raise SuggestionError(f"千问建议不可用，{exc}。未修改配置。") from None
-    return dict(routes=values,reason=result["reason"][:800])
-
-
-def skill_root():
-    home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
-    return Path(home).expanduser().resolve() / "skills/antigravity-delegate"
-
-
-def delegate_script():
-    return skill_root() / "scripts/delegate.py"
-
-
-def suggest(policy, stats, *, context=None):
-    model = "qwen3.8-flash"
-    if model not in policy["catalog"]["claude"]:
-        raise ValueError("未找到千问推荐模型，请检查本机映射")
-    script = delegate_script()
-    categories = {}
-    summary = [dict(group=categories.setdefault(r["category"],len(categories)+1),
-                    agent=r["agent"],model=r["model"],samples=r["samples"],score=r["score"])
-               for r in stats if r["eligible"]]
-    payload = dict(scores=summary)
-    prompt = ("只输出单个合法 JSON 对象，格式为 "
-              '{"routes":{},"reason":"中文建议"}。禁止 Markdown、额外字段及未转义的换行。'
-              "reason 写 2 至 4 句简明中文，给出数字依据和具体行动，不引用字段名。"
-              "group 是匿名任务类型，仅同组可比。缺少依据时保留现配置。")
-    if context is not None:
-        payload["stats"] = context
-        prompt += ("复盘超时、文件范围、返工、独立审核和用量缺口。missing 是缺少主控用量或基线的任务数，"
-                   "unclassified 是无法归因的历史超时，不据此调参。勿推断费用或因果。")
-    if context is None or context["comparableGroups"]:
-        payload.update(routes=policy["routes"], options=policy["options"])
-        prompt += ("GPT 负责产品原型、疑难接管与验收，Gemini 负责架构和主要编码，Claude Code 仅在 "
-                   "small/unit/fix 用旗舰编码且须独立审核。routes 仅列出需改变的阶段到可选模型完整值的映射。")
-    else:
-        prompt += "没有足够的同类对比样本，routes 必须为空对象。"
-    prompt += json.dumps(payload,ensure_ascii=False,separators=(",",":"))
-    seconds = 150 if context is not None else 75
-    if not SUGGEST_LOCK.acquire(blocking=False):
-        raise RuntimeError("正在生成建议，请稍候")
-    try:
-        with tempfile.TemporaryDirectory() as cwd:
-            proc = subprocess.run([sys.executable,str(script),"--cwd",cwd,"--engine","claude","--model",model,
-                                   "--timeout",str(seconds)],input=prompt,text=True,capture_output=True,timeout=seconds+10)
-        return read_suggestion(proc,policy)
-    except subprocess.TimeoutExpired:
-        raise SuggestionError("千问诊断超时，请稍后重试。",504) from None
-    except OSError:
-        raise SuggestionError("无法启动本机委派进程。",503) from None
-    finally:
-        SUGGEST_LOCK.release()
+def check_plan(work, resolved):
+    # Free-form role names are descriptive. Recognized agent IDs and model IDs bind a dispatch.
+    owner = work["owner"]
+    agent = next((k for k, v in ENGINES.items() if owner.lower() in (k,v.lower())), None)
+    if agent and agent != resolved["engine"]:
+        raise ValueError("执行端与计划不一致，请核对派发参数或重新决策")
+    if work.get("model") and work["model"] != resolved["model"]:
+        raise ValueError("模型与计划不一致，请核对派发参数或重新决策")
+    resolved.update(plannedOwner=owner, plannedModel=work.get("model"), role=work.get("role"))

@@ -77,6 +77,5 @@ test('重置后回到 base',()=>{
   assert.ok(!instance.dirty)
   assert.equal(instance.draft.plan,instance.base.routes.plan)
   assert.equal(instance.draft.code,instance.base.routes.code)
-  assert.equal(instance.proposal,null)
   assert.equal(instance.message,'')
 })

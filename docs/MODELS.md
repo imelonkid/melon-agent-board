@@ -1,31 +1,24 @@
-# 模型分工与交叉审查
+# 委派与交叉审查
 
-在「代理策略 → 场景模型 → 分工与模型选择」查看版本。v0 从本机委派脚本的 STAGE_MODELS 表读取。选择模型后确认保存，历史版本先恢复到草稿。版本冲突需重载。
+所有内置 run 示例均假设已按[任务与交接](../skills/melon-board/references/tasks.md)登记对应任务和分工。发起新任务前先评估直做是否足够。
 
-|环节|默认负责人|复核方式|
-|---|---|---|
-|产品、原型、最终验收|GPT|跨模块、高风险或有争议的方案请 Gemini 挑错|
-|技术设计与架构|Gemini Neon High 或 Carbon High|GPT 对照验收条件审查取舍|
-|编码与修复|Gemini Neon Medium 或 High|GPT 审查差异与跑测试，按风险追加独立文本审查|
-|疑难问题|GPT 接管，Gemini 提供诊断|同一问题两轮有效返工无果后，修复者不独自放行|
-|独立文本审查|默认 Gemini，可改为 Claude Code|仅向千问 Token Plan 提供获准的脱敏材料|
+## 生效策略与变更记录
 
-主控选择是宿主偏好，不能更换运行中的 GPT 会话。委派使用新版 antigravity-delegate 的 --stage。显式 --model、--engine、续接与 Swarm 优先。直接使用 agy 或 claude 不经过策略。交叉审查按需发起，不自动派发额外付费任务。
+启动 `python3 board.py serve` 后进入「代理策略」。模型目录来自本机 CLI 及本地缓存和映射，目录可见不保证当前账号有额度。打开看板或修改策略不会发起模型任务。草稿确认后才影响后续轮次。切换策略页签会保留当前草稿，离开策略页前请先保存。离线快照不能写入。
 
-## 目录与建议
-
-看板服务启动及之后每 6 小时读取 Codex model/list、agy models 和 Claude Code 的本机编码映射。Codex 目录可能来自缓存，RPC 不可用时只读本机可见缓存。目录与别名不证明配额、后端实际路由或调用成功。专用编排和多媒体模型不进入常规编码列表。
-
-按「AI 推荐」才调用 Claude Code 的 qwen3.8-flash，消耗千问订阅。仅传分工、模型选项及达到独立任务样本门槛的模型汇总评分，不传项目路径、提示词和代码。模型根据角色、任务复杂度和已有评分给出理由与差异，可保留现值。填入草稿可继续人工修正，确认保存才影响新委派。请求失败不切换厂商。
+- **选择顺序**　兼容的显式参数优先。显式指定执行端、模型、续接会话或 swarm 时跳过阶段覆盖。其他轮次按已保存的阶段配置选择，未配置的阶段继承内置默认值。产品、原型、接管和验收是主控偏好，不切换当前宿主模型。独立 Codex 复核须显式指定执行端和模型。
+- **计划约束**　内置派发将已识别的执行端名称或别名（Antigravity / agy、Claude Code / claude、Codex / codex）和填写的 `model` 原始标识视为硬约束。不要填展示名。其他负责人描述只供人工核对。冲突时在启动前拒绝执行，请核实参数或更新计划。原有文件读取、授权编辑和受控审核限制始终有效。
+- **设置与回滚**　模型历史可恢复到草稿并保存为新版本。旧完整快照仍可读取，新保存只记录偏离默认值的选择。超时设置以分钟为单位，含空闲、总时限与一次宽限，在变更历史中确认回滚也会生成新版本。多个窗口同时编辑时，过期写入会被拒绝。显式固定时限不受动态档位影响。
+- **存储与隔离**　默认使用 `~/.config/melon-board/timeouts.db` 和 `~/.config/melon-board/timeouts.routes.db`。指定独立的 `--db sample.db` 时分别读取同目录的 `sample.timeouts.db` 和 `sample.timeouts.routes.db`。每轮请求模型和通道回报在节点详情中分列。CLI 回报不能证明服务端内部路由。
 
 ## Claude Code 编码
 
-参见[三方协作](COLLABORATION.md)。small、unit、fix 分别用于低风险功能、测试和修复。统一使用 `board.py run`，这三个阶段自动进入旗舰编码与独立审核流程。选择明确可共享的现有文本文件，新增文件先由主控创建空文件。下例在看板仓库执行，--check 后的参数是主控指定的本机测试，不经过 shell 解析。
+small、unit、fix 分别用于低风险功能、测试和修复。统一使用 `board.py run`，这三个阶段自动进入旗舰编码与独立审核流程。选择明确可共享的现有文本文件，新增文件先由主控创建空文件。下例在看板仓库执行，--check 后的参数是主控指定的本机测试，不经过 shell 解析。
 
 ```sh
 python3 board.py run --project melon-board example counter --stage small --cwd "$PWD" \
-  --edit ui/model-editor.js --check node --check ui/model-editor.js <<'TASK'
-只改草稿计数的文案，让用户能看到未保存的修改数量。
+  --edit ui/canvas.js --check node --check ui/canvas.js <<'TASK'
+只改任务列表空状态的提示文案，提醒用户先发起委派。
 TASK
 ```
 
@@ -35,11 +28,13 @@ TASK
 
 需要本机 Claude Code、已配置的 ~/.zsh/conf.d/claude.zsh 和启动进程可访问的 Token Plan 环境变量。仅读取地址和凭据引用，不执行 shell 文件。调用在空临时目录下使用 bare、无工具、无会话持久化模式。此通道不读取项目、执行代码或生成媒体。需要访问文件的审查请显式使用 --engine agy。
 
-在看板仓库运行下例会向千问发送标准输入，需先确认材料可用。运行前确认已安装 antigravity-delegate。
+在看板仓库运行下例会向千问发送标准输入，需先确认材料可用。运行前确认已配置本机 Claude Code。
 
 ```sh
 printf '%s\n' '请复核这一条产品约束是否可测试：保存后刷新应保留当前页。' |
   python3 board.py run example review --cwd "$PWD" --stage review --engine claude --model qwen3.8-flash
 ```
 
-模型策略与超时策略同目录，使用独立的 timeouts.routes.db。自定义 --db 也会隔离模型版本。仅本机实时页面可写，离线快照只读。
+## Codex 子会话
+
+已授权的文本审查可运行 `python3 board.py run example-02 check --cwd . --stage review --engine codex --model "$MODEL"`，从标准输入提供裁剪后的脱敏材料。明确指定本机支持的型号。使用临时工作区、只读沙箱和受限的 CLI 功能，遇到工具事件拒绝验收。此通道不提供文件读取或写入能力证明。CLI 版本差异可能导致不兼容，失败后先检查现场，不换模型重跑。

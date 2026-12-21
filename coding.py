@@ -94,6 +94,7 @@ def execute(db,args,capture,review):
             raise ValueError("委派未交付有效结果")
         return parse(info["response"])
 
+    blocked = None
     failure = "未取得有效的授权变更"
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,6 +104,7 @@ def execute(db,args,capture,review):
             prompt = ('按需求修改以下 UTF-8 文本。只返回 JSON {"edits":[{"file":"相对路径","old":"唯一原文","new":"替换文本"}]}。'
                       '按顺序应用，空文件用空 old。不要输出解释。需求和文件如下。\n'+json.dumps([brief,before],ensure_ascii=False))
             after = propose(before,dispatch(author,args.work,tmp,flags,prompt))
+        blocked = "review_blocked"
         failure = "未取得匹配版本的独立审核结论"
         rev = digest(after)
         audit["author"] = author["run"]
@@ -120,11 +122,15 @@ def execute(db,args,capture,review):
         reason = verdict.get("reason")
         if verdict.get("revision")!=rev or not isinstance(reason,str) or not reason.strip():
             raise ValueError("审核依据或版本无效")
+        if verdict.get("decision") not in ("pass", "fail"):
+            raise ValueError("审核结论无效")
+        blocked = None
         print("审核意见",reason[:240],file=sys.stderr)
-        if verdict.get("decision")!="pass":
+        review(db, audit["run"], "accepted", "已独立审查版本 "+rev[:12])
+        if verdict["decision"] == "fail":
             failure = "独立审核未通过，原文件未写入"
             raise ValueError("独立审核未通过")
-        review(db,audit["run"],"accepted","已独立审查版本 "+rev[:12])
+        blocked = "integration"
         failure = "基线变化或交付写入失败，请核对文件"
         if snapshot(root,args.edit)!=before:
             raise ValueError("原文件已变动，停止写入")
@@ -134,6 +140,7 @@ def execute(db,args,capture,review):
         failure = "独立审核已通过，本机测试或版本复核未通过"
         env = {k: os.environ[k] for k in ("PATH", "LANG", "TMPDIR") if k in os.environ}
         if subprocess.run(args.check, cwd=root, env=env, stdin=subprocess.DEVNULL, timeout=300).returncode:
+            blocked = None
             raise ValueError("本机测试未通过，保留已审核修改供排查")
         if digest(snapshot(root,args.edit))!=rev:
             raise ValueError("测试后版本不一致")
@@ -148,5 +155,5 @@ def execute(db,args,capture,review):
             for item in (audit,author):
                 rid = item.get("run")
                 if rid and db.execute("SELECT kind FROM events WHERE run=? ORDER BY seq DESC LIMIT 1",(rid,)).fetchone()==("submitted",):
-                    review(db,rid,"rejected",failure)
+                    review(db,rid,"rejected",failure, failure_code=blocked if item is author else None)
         raise
