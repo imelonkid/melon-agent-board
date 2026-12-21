@@ -572,3 +572,17 @@ test('the analysis summary renders outside the task document loop',()=>{
   const report={choices:{direct:1},closed:1,suggestions:[]}
   assert.equal(render({analysis:{report,stale:false}},[]).type,'article')
 })
+
+test('session recovery links accepted turns without counting a retry and respects replay',()=>{
+  const a=row('a','design',100,'submitted','accepted')
+  const b=row('b','design',110,'submitted','accepted')
+  b.session={parent:'a',action:'resume',label:'续接原会话',reason:'按原范围继续'}
+  const v=board([a,b])
+  assert.equal(v.nodes[2].relation,'续接原会话 R1')
+  assert.equal(v.nodes[1].relation,'R2 续接原会话通过')
+  v.seek(102)
+  assert.equal(v.nodes[1].relation,'')
+  v.seek(110)
+  assert.equal(v.nodes[2].original.run,'a')
+  assert.equal(v.nodes[1].relation,'')
+})

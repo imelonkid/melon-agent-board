@@ -8,6 +8,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from delegation import sessions
 from delegation.adapters import antigravity, claude_code
 from delegation.core import ControlError, Deadline, RunFailure, emit
 from delegation.policy import (
@@ -54,6 +55,9 @@ def arguments():
 
 
 def run(args):
+    args.binding = sessions.read_binding()
+    if args.binding and args.engine == "agy":
+        args.conversation = args.binding["provider"]
     timer = Deadline(args, control_reader())
     try:
         return ADAPTERS[args.engine].run(args, timer)

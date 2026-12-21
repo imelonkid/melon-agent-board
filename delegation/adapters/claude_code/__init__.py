@@ -6,6 +6,8 @@ import re
 import shlex
 import subprocess
 import tempfile
+import uuid
+from delegation import sessions
 
 from delegation.core import (
     RunFailure, classify_error, emit, consume_stream, terminate_process_group, timeout_code,
@@ -39,7 +41,13 @@ def run(args, timer):
     except (FileNotFoundError, ValueError) as exc:
         raise RunFailure("auth", "请检查 Claude Code 的 Token Plan 配置") from exc
     command = ["claude", "--bare", "-p", "--model", model, "--output-format", "stream-json",
-               "--verbose", "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
+               "--verbose", "--tools", "", "--strict-mcp-config"]
+    binding = args.binding
+    if binding:
+        provider = binding["provider"] or str(uuid.UUID(binding["slot"]))
+        command += ["--resume" if binding["provider"] else "--session-id", provider]
+    else:
+        command.append("--no-session-persistence")
     meta = dict(engine="claude", requested_model=model, stage=args.stage)
     data = None
 
@@ -51,6 +59,14 @@ def run(args, timer):
         kind = item.get("type")
         if kind == "error" or item.get("is_error") or item.get("error"):
             raise RunFailure(classify_error(item), "Claude Code 返回错误事件")
+        if binding:
+            if item.get("session_id") != provider:
+                raise RunFailure("protocol", "Claude Code 未匹配指定会话")
+            if kind == "system" and item.get("subtype") == "init":
+                meta["conversation_id"] = provider
+                emit("init", **meta, phase="waiting", timeout=timer.snapshot())
+            elif kind in ("assistant", "result") and "conversation_id" not in meta:
+                raise RunFailure("protocol", "Claude Code 未确认会话")
         if kind == "assistant":
             message = item.get("message")
             if not isinstance(message, dict):
@@ -75,13 +91,14 @@ def run(args, timer):
                 raise RunFailure("model_mismatch", "Claude Code 模型与请求不符")
 
     failure = problem = reason = None
-    with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryFile() as source:
+    with sessions.workspace(binding) as cwd, tempfile.TemporaryFile() as source:
         source.write(args.prompt.encode())
         source.seek(0)
         proc = subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 cwd=cwd, env=env, start_new_session=True)
         try:
-            emit("init", **meta, phase="waiting", timeout=timer.snapshot())
+            if not binding:
+                emit("init", **meta, phase="waiting", timeout=timer.snapshot())
             reason = consume_stream(proc, timer, consume)
         except RunFailure as exc:
             failure, problem = exc.code, str(exc)

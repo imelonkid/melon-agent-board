@@ -86,6 +86,9 @@ def copy_table(src, dest, table, seq_map):
     added = 0
     for row in src.execute(f"SELECT * FROM {table} ORDER BY rowid"):
         values = list(row)
+        if table == "run_sessions":
+            # History import must not grant access to local executor sessions.
+            values[cols.index("provider_id")] = values[cols.index("slot")] = None
         for field in ("seq", "through_seq"):
             if field in cols:
                 i = cols.index(field)
@@ -140,6 +143,9 @@ def validate(db):
         "code_reviews": """SELECT author FROM code_reviews c WHERE NOT EXISTS
                          (SELECT 1 FROM events a WHERE a.run=c.author AND (c.reviewer IS NULL OR EXISTS
                          (SELECT 1 FROM events r WHERE r.run=c.reviewer AND r.task=a.task)))""",
+        "run_sessions": """SELECT run FROM run_sessions s WHERE NOT EXISTS (
+                          SELECT 1 FROM task_run_links a WHERE a.run=s.run AND (s.parent IS NULL OR EXISTS
+                          (SELECT 1 FROM task_run_links b WHERE b.run=s.parent AND b.task=a.task AND b.work=a.work)))""",
         "task_run_links": """SELECT run FROM task_run_links l WHERE NOT EXISTS
                             (SELECT 1 FROM events WHERE run=l.run AND task=l.task AND work=l.work)
                             OR (author IS NOT NULL AND NOT EXISTS

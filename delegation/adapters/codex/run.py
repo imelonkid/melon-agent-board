@@ -13,6 +13,7 @@ import sqlite3
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from delegation import sessions
 from delegation.core import (
     ControlError, Deadline, RunFailure, classify_error, emit, consume_stream, terminate_process_group, timeout_code,
 )
@@ -31,7 +32,7 @@ def request(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--engine", required=True, choices=["codex"])
     parser.add_argument("--model", required=True, action="append")
-    parser.add_argument("--stage", required=True, choices=["review"])
+    parser.add_argument("--stage", required=True, choices=["review", "design"])
     parser.add_argument("--cwd", required=True, type=Path)
     add_timeout_options(parser)
     args = parser.parse_args(argv)
@@ -57,25 +58,32 @@ def arguments():
     task = sys.stdin.read().strip()
     if not task:
         parser.error("请从标准输入提供已授权的审核材料")
-    args.prompt = ("仅复核下方的授权文本。禁止使用工具、读写文件、访问网络或转派任务。"
+    args.binding = sessions.read_binding()
+    purpose = "仅复核下方的授权文本。" if args.stage == "review" else "仅基于授权文本讨论方案。"
+    args.prompt = (purpose + "禁止使用工具、读写文件、访问网络或转派任务。"
                    "不得声称已检查未提供的文件或已执行测试。\n" + task)
     return args
 
 
-def command(model):
+def command(model, binding=None):
     cmd = ["codex", "exec", "--json", "--model", model, "--sandbox", "read-only",
-           "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
+           "--ignore-user-config", "--skip-git-repo-check",
            "--enable", "omit_skill_descriptions", "--enable", "skip_host_skill_discovery",
            "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
            "-c", "project_doc_max_bytes=0"]
     for feature in DISABLED:
         cmd.extend(["--disable", feature])
+    if not binding:
+        cmd.append("--ephemeral")
+    elif binding["provider"]:
+        cmd.extend(["resume", binding["provider"]])
     return cmd + ["-"]
 
 
 class Review:
     def __init__(self, args, timer):
         self.meta = dict(engine="codex", stage=args.stage, requested_model=args.model)
+        self.expected = args.binding and args.binding["provider"]
         self.timer = timer
         self.state = "thread.started"
         self.answer = ""
@@ -100,6 +108,8 @@ class Review:
                 thread = event.get("thread_id")
                 if not isinstance(thread, str) or not thread.strip():
                     raise ValueError("missing thread")
+                if self.expected and self.expected != thread:
+                    raise RunFailure("protocol", "Codex 未匹配指定会话")
                 self.meta["thread_id"] = thread
                 emit("init", phase="waiting", **self.meta, timeout=self.timer.snapshot())
                 self.state = "turn.started"
@@ -147,10 +157,10 @@ def main():
     problem = reason = failure = None
     code = None
     try:
-        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryFile() as source:
+        with sessions.workspace(args.binding) as cwd, tempfile.TemporaryFile() as source:
             source.write(args.prompt.encode())
             source.seek(0)
-            proc = subprocess.Popen(command(args.model), cwd=cwd, env=env, stdin=source,
+            proc = subprocess.Popen(command(args.model, args.binding), cwd=cwd, env=env, stdin=source,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     start_new_session=True)
             try:
