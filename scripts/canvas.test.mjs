@@ -282,3 +282,99 @@ test('invalid or unavailable browser storage does not break navigation',()=>{
   v.watch.pageState(v.pageState)
   assert.equal(v.screen,'policy')
 })
+
+test('late failure classification and takeover stay outside the original replay duration',()=>{
+  const r=row('r','audit',1000,'init','failed')
+  r.events[2].failure={origin:'lead',code:'auth',label:'认证失败',memo:'复查登录状态',at:new Date(10200000).toISOString()}
+  r.takeover={at:new Date(10800000).toISOString(),reason:'主控重新验证'}
+  const v=board([r])
+  assert.equal(v.last,1002)
+  assert.equal(v.node.label,'认证失败')
+  assert.match(v.node.note,/已接管/)
+  v.seek(v.last)
+  assert.equal(v.current.takeover,null)
+  assert.equal(v.failureOf(v.current),undefined)
+  assert.doesNotMatch(JSON.stringify(v.log),/认证失败|登录状态/)
+  v.latest()
+  v.documents=[{task:'test',closed:true}]
+  assert.equal(v.active.state,'已结项')
+  assert.equal(v.focusTasks.length,0)
+  assert.equal(v.inScope(v.active,'已验收'),false)
+  assert.equal(v.node.state,'failed')
+})
+
+test('phase, deadline, retry and acceptance reflect only the visible events',()=>{
+  const a=row('old','inspect',100,'init','step','step','step','failed')
+  const b=row('next','inspect',110,'submitted','accepted')
+  b.retryOf='old'
+  a.engine='Claude Code'
+  b.engine='Codex'
+  const phases=['starting','reading','tool','waiting','responding']
+  phases.forEach((phase,i)=>a.events[i].phase=phase)
+  a.events[1].timeout={mode:'dynamic',idle_seconds:60,deadline_seconds:60,max_seconds:300}
+  a.events[3].timeout={...a.events[1].timeout,deadline_seconds:120}
+  a.events[5].timeout={...a.events[3].timeout,reason:'idle'}
+  const v=board([a,b])
+  for(const [i,label] of ['启动中','读取材料','执行工具','等待响应','接收响应'].entries()){
+    v.seek(100+i)
+    assert.equal(v.node.label,label)
+    assert.equal(v.nodes[2].engine,'待启动')
+  }
+  v.seek(101)
+  assert.equal(v.node.deadline,'动态期限 01:00')
+  v.seek(110)
+  assert.equal(v.node.label,'无进展超时')
+  assert.equal(v.node.engine,'Claude Code')
+  assert.equal(v.nodes[2].engine,'Codex')
+  assert.equal(v.node.deadline,'动态期限 02:00')
+  assert.equal(v.nodes[2].relation,'重试 R1')
+  assert.equal(v.node.retry,undefined)
+  v.seek(111)
+  assert.equal(v.node.retry,undefined)
+  v.seek(112)
+  assert.equal(v.node.relation,'R2 重试通过')
+  assert.equal(v.fixed({idle_seconds:60,max_seconds:60}),true)
+  assert.equal(v.fixed({mode:'dynamic',idle_seconds:60,max_seconds:60}),false)
+})
+
+test('quality excludes unverified outputs even if legacy scores exist',()=>{
+  const rows=['failed','unknown','accepted','review_blocked','integration','pending','takeover','valid'].map((k,i)=>{
+    const r=row(k,k,i*10,...(['failed','unknown','accepted'].includes(k)?[k]:k==='pending'?['submitted']:['submitted','rejected']))
+    if(['review_blocked','integration'].includes(k))r.events.at(-1).failure={code:k,label:'审核受阻'}
+    if(k==='takeover')r.takeover={at:new Date(500).toISOString()}
+    r.events[1].selected_model='X'
+    return r
+  })
+  rows[0].assessment={score:90,scores:Object.fromEntries(rows.map(r=>[r.run,r.run==='valid'?92:1])),rework_runs:[]}
+  const v=board(rows)
+  assert.equal(v.models.length,1)
+  assert.equal(v.models[0].score,'92.0')
+  assert.equal(v.models[0].count,1)
+  for(const r of v.runs.slice(0,-1))assert.equal(v.runScore(r,v.report),null)
+  assert.equal(v.reliability.find(g=>g.name==='Claude Code').count,0)
+  const stats=v.reliability.find(g=>g.name==='Antigravity')
+  assert.equal(stats.delivered,1)
+  assert.equal(stats.failed,3)
+  assert.equal(stats.causes.get('审核受阻'),2)
+  const failure=board(rows.slice(0,-1))
+  assert.equal(failure.graded.length,0)
+  assert.equal(failure.metrics[0][1],'—')
+  assert.equal(failure.inScope(failure.active,'已评分'),false)
+  v.screen='history'
+  v.failureFilter='审核受阻'
+  assert.equal(v.shown.length,1)
+  v.failureFilter='认证失败'
+  assert.equal(v.shown.length,0)
+})
+
+test('stale timeout suggestions and null task scores never drive analytics',()=>{
+  const r=row('a','editor',1,'submitted','accepted')
+  r.assessment={score:null,scores:{a:52},rework_runs:[]}
+  const v=board([r])
+  v.analysis={stale:true,report:{timeoutGroups:[{agent:'Codex'}]}}
+  assert.equal(v.timeoutGroups.length,0)
+  assert.equal(v.models[0].score,'—')
+  assert.equal(v.graded.length,0)
+  v.analysis.stale=false
+  assert.equal(v.timeoutGroups.length,1)
+})

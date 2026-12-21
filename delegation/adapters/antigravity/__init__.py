@@ -1,15 +1,14 @@
 """Antigravity stream parser and isolated single-turn execution."""
 import json
 from pathlib import Path
-import queue
 import re
 import shutil
 import subprocess
 import tempfile
-import threading
-import time
 
-from delegation.core import ControlError, emit, terminate_process_group
+from delegation.core import (
+    ControlError, RunFailure, classify_error, emit, consume_stream, terminate_process_group, timeout_code,
+)
 
 
 class Turn:
@@ -17,6 +16,7 @@ class Turn:
         self.args = args
         self.timer = timer
         self.timeout_reason = None
+        self.failure = None
         self.cid = None
         self.model = None
         self.completed = set()
@@ -28,13 +28,18 @@ class Turn:
         self.diagnostics = set()
         self.models = set()
 
-    def consume(self, line):
+    def fail(self, code, description):
+        self.failure = self.failure or code
+        self.problems.append(description)
+
+    def consume(self, raw):
+        line = raw.decode("utf-8", errors="replace")
         # 某些版本会把启动日志混入输出。不要转发原始参数、工具输出或登录链接。
         try:
             item = json.loads(line)
         except json.JSONDecodeError:
             if line.lstrip().startswith("{"):
-                self.problems.append("事件 JSON 不完整")
+                self.fail("protocol", "事件 JSON 不完整")
             if "authentication required" in line.lower():
                 self.diagnostics.add("agy 请求登录")
             return
@@ -42,38 +47,40 @@ class Turn:
             return
         event = item.get("event")
         if self.result is not None and event in ("init", "step_update", "result"):
-            raise ValueError("单轮委派在最终结果之后收到额外步骤或结果")
+            raise RunFailure("protocol", "单轮委派在最终结果之后收到额外步骤或结果")
         if self.cid and item.get("conversation_id", self.cid) != self.cid:
-            raise ValueError("事件不属于本次会话")
+            raise RunFailure("protocol", "事件不属于本次会话")
         if event == "init":
             init_data = item["init"]
             cid = item.get("conversation_id")
             cwd = init_data["cwd"]
             if not cid or self.cid or (self.args.conversation and self.args.conversation != cid):
-                raise ValueError("会话 ID 缺失、重复或与指定会话不符")
+                raise RunFailure("protocol", "会话 ID 缺失、重复或与指定会话不符")
             if not cwd or Path(cwd).resolve() != self.args.cwd:
-                raise ValueError("实际工作目录与目标项目不符")
+                raise RunFailure("protocol", "实际工作目录与目标项目不符")
             raw_model = init_data.get("model")
             actual_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
             if self.args.requested_model:
                 if not actual_model:
-                    raise ValueError("init 事件缺少实际模型信息")
+                    raise RunFailure("protocol", "init 事件缺少实际模型信息")
                 if actual_model != self.args.requested_model:
-                    raise ValueError(f"实际模型 {actual_model} 与请求模型 {self.args.requested_model} 不符")
+                    raise RunFailure("model_mismatch", "实际模型与请求模型不符")
             self.cid = cid
             self.model = actual_model
-            emit("init", engine="agy", timeout=self.timer.snapshot(), conversation_id=cid, cwd=cwd, stage=self.args.stage,
+            emit("init", engine="agy", phase="waiting", timeout=self.timer.snapshot(),
+                 conversation_id=cid, cwd=cwd, stage=self.args.stage,
                  requested_model=self.args.requested_model, model=self.model)
         elif event == "step_update":
             step = item["step_update"]
             if not self.cid or step.get("conversation_id", self.cid) != self.cid:
-                raise ValueError("步骤不属于本次会话")
+                raise RunFailure("protocol", "步骤不属于本次会话")
             state = step.get("state")
             tool = step.get("tool_name")
             raw_info = step.get("tool_info")
             info = raw_info if isinstance(raw_info, dict) else {}
             if state in ("ERROR", "FAILED", "DENIED", "CANCELLED") or step.get("error") or info.get("error"):
-                self.problems.append(f"步骤失败 {tool or step.get('step_type')}")
+                failure = "permission" if state == "DENIED" else classify_error(step.get("error") or info.get("error"))
+                self.fail(failure, "步骤失败" + (" swarm" if tool == "swarm" else ""))
                 return
             if tool and state == "DONE":
                 self.completed.add(tool)
@@ -106,51 +113,57 @@ class Turn:
                             self.unread.discard(resolved)
                         data["file"] = (str(resolved.relative_to(self.args.cwd))
                                         if self.args.cwd in resolved.parents else "项目外文件")
-                if tool or step.get("step_type") == "agent_response":
+                phase = "waiting"
+                if tool:
+                    if state == "ACTIVE":
+                        phase = "reading" if tool == "read_file" else "tool"
                     self.timer.progress(step)
-                emit("step_update", timeout=self.timer.snapshot(), **data)
+                elif step.get("step_type") == "agent_response":
+                    phase = "responding"
+                    self.timer.progress(step)
+                emit("step_update", engine="agy", phase=phase, timeout=self.timer.snapshot(), **data)
         elif event == "result":
             result = item["result"]
             if not self.cid and result.get("status") == "ERROR":
                 # CLI 恢复历史失败时只返回 result。保留失败状态，不接纳未核验的回答。
                 error = str(result.get("error", "")).lower()
                 if self.args.conversation and "conversation" in error and "not found" in error:
-                    self.problems.append("找不到指定的历史会话，未自动改用其他会话")
+                    self.fail("execution", "找不到指定的历史会话，未自动改用其他会话")
                 else:
-                    self.problems.append("agy 在建立会话前失败")
+                    self.fail(classify_error(error), "agy 在建立会话前失败")
                 self.result = {"status": "ERROR", "duration_seconds": result.get("duration_seconds")}
                 return
             if not self.cid or self.cid != result.get("conversation_id"):
-                raise ValueError("最终结果未匹配到唯一会话")
+                raise RunFailure("protocol", "最终结果未匹配到唯一会话")
             self.result = result
         elif event == "error":
-            self.problems.append("agy 返回错误事件")
+            self.fail(classify_error(item), "agy 返回错误事件")
 
     def finish(self, code):
         result = self.result or {}
-        if code:
-            self.problems.append(f"agy 退出码 {code}")
-        if not self.result:
-            self.problems.append("未收到最终 result")
-        elif result.get("status") != "SUCCESS":
-            self.problems.append("最终状态未成功")
         if result.get("denied_actions"):
-            self.problems.append("存在被拒绝的操作")
+            self.fail("permission", "存在被拒绝的操作")
         if result.get("error") or result.get("errors"):
-            self.problems.append("最终结果包含错误")
+            self.fail(classify_error(result.get("error") or result.get("errors")), "最终结果包含错误")
+        if code:
+            self.fail("execution", f"agy 退出码 {code}")
+        if not self.result:
+            self.fail("protocol", "未收到最终 result")
+        elif result.get("status") != "SUCCESS":
+            self.fail("execution", "最终状态未成功")
         response = result.get("response")
         if result.get("status") == "SUCCESS" and (not isinstance(response, str) or not response.strip()):
-            self.problems.append("最终回答为空")
+            self.fail("evidence", "最终回答为空")
         missing = sorted(set(self.args.require_tool) - self.completed)
         if missing:
-            self.problems.append("未完成指定工具调用 " + ", ".join(missing))
+            self.fail("evidence", "未完成指定工具调用")
         if self.args.stage == "swarm" and len(self.swarm_dispatch_steps) < 2:
-            self.problems.append(
-                "阶段 swarm 缺少并行派发证据（仅代表已派发待复核，需至少 2 个不同 step_index 且不同非空 name 的"
+            self.fail(
+                "evidence", "阶段 swarm 缺少并行派发证据（仅代表已派发待复核，需至少 2 个不同 step_index 且不同非空 name 的"
                 f" swarm action=add DONE，实际 {len(self.swarm_dispatch_steps)}）"
             )
         for path in sorted(self.unread):
-            self.problems.append(f"缺少读取记录 {path.relative_to(self.args.cwd)}")
+            self.fail("evidence", f"缺少读取记录 {path.relative_to(self.args.cwd)}")
         metadata = {"selected_model": next(iter(self.models))} if len(self.models) == 1 else {}
         # 只取最终汇总，避免重复累计 step_update 的计数。
         usage = result.get("usage")
@@ -163,12 +176,20 @@ class Turn:
         timeout = self.timer.snapshot()
         if self.timeout_reason:
             timeout["reason"] = self.timeout_reason
-        emit("result", timeout=timeout, **metadata, conversation_id=self.cid, stage=self.args.stage,
+        if self.problems:
+            if self.failure in ("execution", "protocol") and "agy 请求登录" in self.diagnostics:
+                self.failure = "auth"
+            elif self.failure in ("execution", "protocol") and "宿主限制了本地操作" in self.diagnostics:
+                self.failure = "permission"
+            metadata["failure_code"] = self.failure or "unknown"
+        else:
+            metadata["phase"] = "responding"
+        emit("result", engine="agy", timeout=timeout, **metadata, conversation_id=self.cid, stage=self.args.stage,
              requested_model=self.args.requested_model, model=self.model,
              status=result.get("status"), exit_code=code,
              duration_seconds=result.get("duration_seconds"), tools=sorted(self.completed),
              outcome="未完成" if self.problems else "待复核", problems=self.problems,
-             warnings=sorted(self.diagnostics), response=response if isinstance(response, str) else "")
+             warnings=sorted(self.diagnostics), response=response if not self.problems else "")
         return int(bool(self.problems))
 
 
@@ -188,49 +209,23 @@ def run(args, timer):
         with errors.open("wb") as err:
             proc = subprocess.Popen(command, cwd=args.cwd, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=err,
-                                    text=True, encoding="utf-8", errors="replace", start_new_session=True)
-        lines = queue.Queue(maxsize=128)
-
-        def read_stream():
-            with proc.stdout:
-                for line in proc.stdout:
-                    lines.put(line)
-            lines.put(None)
-
-        threading.Thread(target=read_stream, daemon=True).start()
-        # The parent owns the sliding deadline, including startup and process exit.
+                                    start_new_session=True)
         try:
-            eof = False
-            while True:
-                reason = timer.check()
-                if reason:
-                    turn.timeout_reason = reason
-                    if reason == "stopped":
-                        turn.problems.append("人工停止，需核对已发生的操作")
-                    else:
-                        label = "达到总时限" if reason == "limit" else "长时间无有效进展"
-                        turn.problems.append(f"超时（{label}），需核对已发生的操作")
-                    break
-                wait = max(0, timer.end - time.monotonic())
-                if timer.control:
-                    wait = min(1, wait)
-                try:
-                    if eof:
-                        proc.wait(timeout=wait)
-                        break
-                    line = lines.get(timeout=wait)
-                except (queue.Empty, subprocess.TimeoutExpired):
-                    continue
-                if line is None:
-                    eof = True
-                elif time.monotonic() < timer.end:
-                    turn.consume(line)
-        except ControlError as exc:
-            turn.problems.append(str(exc))
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
-            turn.problems.append(str(e) if isinstance(e, ValueError) else "事件格式异常")
+            reason = consume_stream(proc, timer, turn.consume)
+            if reason:
+                turn.timeout_reason = reason
+                label = {"idle": "超时（长时间无有效进展）", "limit": "超时（达到总时限）",
+                         "stopped": "人工停止"}[reason]
+                turn.fail(timeout_code(reason), label + "，需核对已发生的操作")
+        except ControlError:
+            turn.fail("execution", "读取委派控制失败")
+        except RunFailure as exc:
+            turn.fail(exc.code, str(exc))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            turn.fail("protocol", "事件格式异常")
         finally:
             terminate_process_group(proc)
+            proc.stdout.close()
         with errors.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 if "operation not permitted" in line.lower():

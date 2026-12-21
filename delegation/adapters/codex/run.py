@@ -4,18 +4,19 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
 import signal
 import subprocess
 import sys
 import tempfile
-import time
+import sqlite3
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from delegation.core import ControlError, Deadline, emit, terminate_process_group
-from delegation.policy import apply_timeout, control_reader
+from delegation.core import (
+    ControlError, Deadline, RunFailure, classify_error, emit, consume_stream, terminate_process_group, timeout_code,
+)
+from delegation.policy import add_timeout_options, apply_timeout, control_reader
 
 
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,79}")
@@ -32,7 +33,7 @@ def arguments():
     parser.add_argument("--model", required=True, action="append")
     parser.add_argument("--stage", required=True, choices=["review"])
     parser.add_argument("--cwd", required=True, type=Path)
-    parser.add_argument("--timeout", type=int, default=300)
+    add_timeout_options(parser)
     args = parser.parse_args()
     if os.environ.get("MELON_BOARD_CODEX_CHILD"):
         parser.error("Codex 子会话不能再次派发任务")
@@ -43,8 +44,11 @@ def arguments():
     args.model = args.model[0]
     if not MODEL.fullmatch(args.model) or args.model in {"current", "auto"}:
         parser.error("请明确指定 Codex 模型")
-    args.timeout_profile = args.idle_timeout = args.max_timeout = None
-    apply_timeout(args, parser)
+    try:
+        apply_timeout(args, parser)
+    except sqlite3.Error:
+        emit("error", engine="codex", failure_code="launch", message="无法读取委派策略")
+        sys.exit(2)
     task = sys.stdin.read().strip()
     if not task:
         parser.error("请从标准输入提供已授权的审核材料")
@@ -78,7 +82,7 @@ class Review:
             raise ValueError("invalid event")
         kind = event.get("type")
         if kind in ("error", "turn.failed"):
-            raise ValueError("CLI failure")
+            raise RunFailure(classify_error(event), "Codex 返回失败状态")
         if kind in ("thread.started", "turn.started", "turn.completed"):
             if self.state != kind:
                 raise ValueError("unexpected lifecycle event")
@@ -86,13 +90,13 @@ class Review:
             if isinstance(model, str) and MODEL.fullmatch(model):
                 self.meta["selected_model"] = model
                 if model != self.meta["requested_model"]:
-                    raise ValueError("model mismatch")
+                    raise RunFailure("model_mismatch", "Codex 模型与请求不符")
             if kind == "thread.started":
                 thread = event.get("thread_id")
                 if not isinstance(thread, str) or not thread.strip():
                     raise ValueError("missing thread")
                 self.meta["thread_id"] = thread
-                emit("init", **self.meta, timeout=self.timer.snapshot())
+                emit("init", phase="waiting", **self.meta, timeout=self.timer.snapshot())
                 self.state = "turn.started"
             elif kind == "turn.started":
                 self.state = "turn.completed"
@@ -113,44 +117,20 @@ class Review:
                     and item.get("type") == "error" and isinstance(item.get("message"), str)
                     and item["message"].startswith("Under-development features enabled: ")):
                 return
+            if isinstance(item, dict) and item.get("type") == "error":
+                raise RunFailure(classify_error(item), "Codex 返回错误事件")
             if self.state != "turn.completed" or not isinstance(item, dict):
                 raise ValueError("unexpected item")
             if item.get("type") not in ("agent_message", "reasoning", "todo_list"):
-                raise ValueError("unexpected tool")
-            if kind == "item.completed" and item["type"] == "agent_message":
-                text = item.get("text")
-                self.answer = text.strip() if isinstance(text, str) else ""
-
-
-def stream(proc, review):
-    # Bounded waits apply even when a child emits a partial line or closes stdout early.
-    timer = review.timer
-    with selectors.DefaultSelector() as selector:
-        selector.register(proc.stdout, selectors.EVENT_READ)
-        pending = b""
-        while True:
-            reason = timer.check()
-            if reason:
-                return reason
-            delay = min(0.5, max(0, timer.end - time.monotonic()))
-            if not selector.get_map():
-                try:
-                    proc.wait(timeout=delay)
-                    return None
-                except subprocess.TimeoutExpired:
-                    continue
-            if not selector.select(delay):
-                continue
-            chunk = os.read(proc.stdout.fileno(), 65536)
-            if not chunk:
-                selector.unregister(proc.stdout)
-                if pending.strip():
-                    review.consume(pending)
-                continue
-            *lines, pending = (pending + chunk).split(b"\n")
-            for line in lines:
-                if line.strip():
-                    review.consume(line)
+                raise RunFailure("permission", "只读文本审核不允许工具调用")
+            if item["type"] == "agent_message":
+                if kind == "item.started":
+                    self.timer.response("codex", item.get("id"), "ACTIVE")
+                elif kind == "item.completed":
+                    text = item.get("text")
+                    self.answer = text.strip() if isinstance(text, str) else ""
+                    if self.answer:
+                        self.timer.response("codex", item.get("id"))
 
 
 def main():
@@ -159,7 +139,7 @@ def main():
     review = Review(args, timer)
     env = {k: os.environ[k] for k in ("PATH", "HOME", "CODEX_HOME", "LANG", "TMPDIR") if k in os.environ}
     env["MELON_BOARD_CODEX_CHILD"] = "1"
-    problem = reason = None
+    problem = reason = failure = None
     code = None
     try:
         with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryFile() as source:
@@ -169,24 +149,39 @@ def main():
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     start_new_session=True)
             try:
-                reason = stream(proc, review)
+                reason = consume_stream(proc, timer, review.consume)
             finally:
                 terminate_process_group(proc)
                 proc.stdout.close()
                 code = proc.returncode
     except KeyboardInterrupt:
         reason = "stopped"
-    except (OSError, ControlError, ValueError):
-        problem = "最终状态未成功，Codex 启动、控制或事件校验失败"
+    except RunFailure as exc:
+        failure, problem = exc.code, str(exc)
+    except ControlError:
+        failure, problem = "execution", "读取委派控制失败"
+    except PermissionError:
+        failure, problem = "permission", "Codex 启动或读取权限不足"
+    except OSError:
+        failure, problem = "launch", "Codex 启动或读取失败"
+    except ValueError:
+        failure, problem = "protocol", "Codex 事件格式或顺序异常"
     timeout = timer.snapshot()
     if reason:
         timeout["reason"] = reason
+        failure = timeout_code(reason)
         problem = "人工停止" if reason == "stopped" else "超时"
     elif not problem:
-        if code or review.state != "done":
-            problem = "最终状态未成功"
+        if code:
+            failure, problem = "execution", "Codex 退出异常"
+        elif review.state != "done":
+            failure, problem = "protocol", "未收到完整的 Codex 轮次"
         elif not review.answer:
-            problem = "最终回答为空"
+            failure, problem = "evidence", "最终回答为空"
+    if failure:
+        review.meta["failure_code"] = failure
+    else:
+        review.meta["phase"] = "responding"
     emit("result", **review.meta, timeout=timeout, usage=review.usage, exit_code=code,
          status="ERROR" if problem else "SUCCESS", outcome="未完成" if problem else "待复核",
          response="" if problem else review.answer, problems=[problem] if problem else [])

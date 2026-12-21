@@ -1,7 +1,7 @@
 """Local dispatch and event capture for Melon Board. Python 3.10+."""
 import argparse
 import routing
-from delegation import decision
+from delegation import decision, diagnostics
 from analytics import worker
 import coding
 import base64
@@ -9,6 +9,7 @@ import json
 import re
 import os
 from contextlib import closing
+from functools import partial
 import sqlite3
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from scoring import assess, rankings
+from scoring import assess, rankings, filter_reports
 from strategy import SCHEMA as POLICY_SCHEMA, strategy, save_review
 
 DEFAULT = Path(__file__).resolve().parent / "data" / "events.db"
@@ -36,6 +37,10 @@ CREATE TABLE IF NOT EXISTS run_controls (run TEXT PRIMARY KEY, extra INTEGER, st
 CREATE TABLE IF NOT EXISTS event_timeouts (seq INTEGER PRIMARY KEY, policy TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage_counts (seq INTEGER PRIMARY KEY, counts TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS event_reasons (seq INTEGER PRIMARY KEY, reason TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS event_diagnostics (
+  seq INTEGER PRIMARY KEY, phase TEXT, code TEXT, origin TEXT, memo TEXT,
+  at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
 CREATE TABLE IF NOT EXISTS run_prompts (run TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assessments (task TEXT PRIMARY KEY, through_seq INTEGER, report TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS task_titles (task TEXT PRIMARY KEY, title TEXT NOT NULL);
@@ -88,6 +93,8 @@ def timeout_policy(data):
     for key in ("grace_used", "controllable"):
         if type(data.get(key)) is bool:
             values[key] = data[key]
+    if data.get("mode") in ("fixed", "dynamic"):
+        values["mode"] = data["mode"]
     if data.get("profile") in ("review", "implement", "complex", "assets"):
         values["profile"] = data["profile"]
     if data.get("reason") in ("idle", "limit", "stopped"):
@@ -95,14 +102,19 @@ def timeout_policy(data):
     return values
 
 
-def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None, timeout=None, *, internal=None, project=None):
+def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None, timeout=None, *,
+           internal=None, project=None, phase=None, failure_code=None, require_plan=False):
     with db:
         event = db.execute("INSERT INTO events(task,work,run,kind,tool) VALUES(?,?,?,?,?)",
                    (*key, kind, tool))
         if kind == "start":
-            decision.record_run(db, *key, author=internal.get("author") if internal else None)
+            decision.record_run(db, *key, author=internal.get("author") if internal else None,
+                                require_plan=require_plan)
             if project:
                 db.execute("INSERT OR IGNORE INTO task_projects VALUES(?,?)", (key[0], project))
+        if phase or failure_code:
+            db.execute("INSERT INTO event_diagnostics(seq,phase,code,origin) VALUES(?,?,?,?)",
+                       (event.lastrowid, phase, failure_code, "runtime"))
         if reason:
             db.execute("INSERT INTO event_reasons VALUES(?,?)", (event.lastrowid, reason))
         if timeout:
@@ -123,7 +135,7 @@ def assign_project(db, task, project, title=None):
 
 
 def takeover(db, run, reason):
-    # Delivery is a separate decision. Keep the failed run and its score intact.
+    # Delivery is a separate decision. Keep the original run intact.
     with db:
         db.execute("BEGIN IMMEDIATE")
         latest = db.execute("""SELECT run, kind FROM events WHERE (task,work) =
@@ -134,12 +146,12 @@ def takeover(db, run, reason):
             raise ValueError("已登记接管")
 
 
-def capture(path, task, work, command, source=None, project=None, *, internal=None, legacy=False):
+def capture(path, task, work, command, source=None, project=None, *, internal=None, legacy=False, require_plan=False):
     run = uuid.uuid4().hex
     key = task, work, run
     db = None
     outcome = None
-    failure = None
+    failure = fault = None
     initialized = False
     codex = len(command) > 1 and command[1] == str(routing.delegate_script("codex"))
     selected_model = None
@@ -147,7 +159,7 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
     timeout = None
     try:
         db = connect(path)
-        append(db, key, "start", internal=internal, project=project)
+        append(db, key, "start", internal=internal, project=project, require_plan=require_plan)
         if codex:
             with db:
                 db.execute("INSERT INTO run_engines VALUES(?,?)", (run, "Codex"))
@@ -176,11 +188,12 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
         except (UnicodeDecodeError, sqlite3.Error) as exc:
             print("提示词未留存", type(exc).__name__, file=sys.stderr)
 
-    def record(kind, tool="", reason=None):
+    def record(kind, tool="", reason=None, *, phase=None, fault=None):
         nonlocal db
         if db is not None:
             try:
-                append(db, key, kind, tool, selected_model, usage, reason, timeout)
+                append(db, key, kind, tool, selected_model, usage, reason, timeout,
+                       phase=phase, failure_code=fault)
             except sqlite3.Error as exc:
                 print("采集中断", type(exc).__name__, file=sys.stderr)
                 db.close()
@@ -205,15 +218,17 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
                 event = data.get("event")
                 if outcome is not None or (event == "init" and initialized):
                     outcome = False
+                    fault = "protocol"
                     failure = "执行器重复或冲突的终态"
                     continue
-                if event in ("init", "step_update", "timeout_update", "result"):
-                    previous = timeout
-                    timeout = timeout_policy(data.get("timeout"))
-                    if event == "timeout_update" and timeout:
+                phase = data.get("phase") if data.get("phase") in diagnostics.PHASES else None
+                policy = timeout_policy(data.get("timeout"))
+                if policy:
+                    previous, timeout = timeout, policy
+                    if event == "timeout_update":
                         added = timeout.get("extra_seconds", 0) - (previous or {}).get("extra_seconds", 0)
                         timeout["update"] = f"人工延时 {added//60} 分钟" if added else "触发一次宽限"
-                if event == "init":
+                if event == "init" or (not initialized and event in ("result", "error")):
                     if db is not None:
                         engine = data.get("engine")
                         with db:
@@ -228,15 +243,19 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
                                       else None for v in fields]
                             if any(labels):
                                 db.execute("INSERT OR REPLACE INTO run_routes VALUES(?,?,?,?)", (run, *labels))
+                if event == "init":
                     initialized = True
-                    record("init")
+                    record("init", phase=phase or "waiting")
                 elif event in ("step_update", "timeout_update"):
                     tool = data.get("tool")
-                    record("step", tool if tool in ("read_file", "list_dir", "grep_search") else "")
+                    record("step", tool if tool in ("read_file", "list_dir", "grep_search") else "", phase=phase)
                 elif event == "result":
                     if internal is not None:
                         internal["response"] = data.get("response")
                     failure = failure_reason(data.get("problems"))
+                    fault = data.get("failure_code")
+                    if not initialized and not fault:
+                        fault = "protocol"
                     if timeout and timeout.get("reason") == "stopped":
                         failure = "人工停止，需核对已执行的操作"
                     elif timeout and timeout.get("reason"):
@@ -251,25 +270,34 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
                     label = data.get("selected_model")
                     if isinstance(label, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,79}", label):
                         selected_model = label
-                    outcome = (initialized and not data.get("problems") and data.get("status") == "SUCCESS"
+                    outcome = (initialized and not fault and not (timeout and timeout.get("reason"))
+                               and not data.get("problems") and data.get("status") == "SUCCESS"
                                and data.get("outcome") == "待复核" and data.get("exit_code") == 0)
                 elif event == "error":
+                    fault = data.get("failure_code")
                     outcome = False
             code = child.wait()
     except OSError:
-        record("unknown")
+        record("failed", fault="launch")
+        if db is not None:
+            db.close()
         raise
     if code or outcome is False:
-        record("failed", reason=failure or (f"委派进程退出码 {code}" if code else "结果未通过委派脚本校验"))
+        fault = diagnostics.failure_code(timeout, fault, failure)
+        if code and outcome is not False and fault == "unknown":
+            fault = "execution"
+        record("failed", fault=fault, reason=failure or (f"委派进程退出码 {code}" if code else "结果未通过委派脚本校验"))
+    elif outcome:
+        record("submitted")
     else:
-        record("submitted" if outcome else "unknown")
+        record("unknown", fault="protocol")
     if db is not None:
         db.close()
     # Explicit legacy scripts preserve their process status, even for non-protocol output.
     return code if legacy or code else int(outcome is not True or db is None)
 
 
-def review(db, run, decision, reason=None):
+def review(db, run, decision, reason=None, *, failure_code=None):
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT task,work,kind FROM events WHERE run=? ORDER BY seq DESC LIMIT 1",
@@ -278,7 +306,7 @@ def review(db, run, decision, reason=None):
             raise ValueError("仅待复核轮次可以验收")
         if decision == "accepted":
             coding.require_pass(db, run)
-        append(db, (row[0], row[1], run), decision, reason=reason)
+        append(db, (row[0], row[1], run), decision, reason=reason, failure_code=failure_code)
 
 
 def explain(db, run, reason):
@@ -291,6 +319,22 @@ def explain(db, run, reason):
             db.execute("INSERT INTO event_reasons VALUES(?,?)", (row[0], reason))
         except sqlite3.IntegrityError as exc:
             raise ValueError("此轮已有原因，不能覆盖") from exc
+
+
+def classify(db, run, code, memo):
+    """Supplement a generic historical failure without rewriting the original evidence."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT seq,kind,policy,code,reason FROM events
+            LEFT JOIN event_timeouts USING(seq) LEFT JOIN event_diagnostics USING(seq)
+            LEFT JOIN event_reasons USING(seq) WHERE run=? ORDER BY seq DESC LIMIT 1""", (run,)).fetchone()
+        if not row or row[1] != "failed" or code not in diagnostics.LABELS or code == "unknown":
+            raise ValueError("仅可为失败轮次补录明确分类")
+        if diagnostics.failure_code(json.loads(row[2]) if row[2] else None, row[3], row[4]) != "unknown":
+            raise ValueError("已有明确分类，不能覆盖")
+        db.execute("""INSERT INTO event_diagnostics(seq,code,origin,memo) VALUES(?,?,'lead',?)
+            ON CONFLICT(seq) DO UPDATE SET code=excluded.code,origin=excluded.origin,
+            memo=excluded.memo,at=excluded.at""", (row[0], code, memo))
 
 
 def clean_title(value):
@@ -320,16 +364,33 @@ def set_title(db, task, task_title, work=None, work_title=None):
 
 def history(db):
     runs = {}
-    for task, work, run, kind, tool, at, model, counts, reason, policy in db.execute(
-            "SELECT task,work,run,kind,tool,at,label,counts,reason,policy FROM events LEFT JOIN model_choices USING(seq) "
-            "LEFT JOIN usage_counts USING(seq) LEFT JOIN event_reasons USING(seq) "
-            "LEFT JOIN event_timeouts USING(seq) ORDER BY seq"):
-        runs.setdefault(run, dict(task=task, work=work, run=run, events=[]))
+    previous = {}
+    takeovers = {run: dict(reason=reason, at=at) for run, reason, at in db.execute("SELECT run,reason,at FROM takeovers")}
+    for task, work, run, kind, tool, at, model, counts, reason, policy, revision, phase, code, origin, memo, when in db.execute(
+            """SELECT e.task,e.work,e.run,kind,tool,e.at,label,counts,reason,policy,l.revision,
+                      d.phase,d.code,d.origin,d.memo,d.at FROM events e
+               LEFT JOIN model_choices USING(seq) LEFT JOIN usage_counts USING(seq)
+               LEFT JOIN event_reasons USING(seq) LEFT JOIN event_timeouts USING(seq)
+               LEFT JOIN event_diagnostics d USING(seq) LEFT JOIN task_run_links l ON e.run=l.run ORDER BY seq"""):
+        if run not in runs:
+            runs[run] = dict(task=task, work=work, run=run, events=[])
+            prior, version = previous.get((task, work), (None, None))
+            if (prior and version == revision and prior not in takeovers and kind == "start"
+                    and runs[prior]["events"][-1]["kind"] in ("failed", "rejected")):
+                runs[run]["retryOf"] = prior
+            previous[task, work] = run, revision
         event = dict(kind=kind, tool=tool, at=at)
         if reason:
             event["reason"] = reason
         if policy:
             event["timeout"] = json.loads(policy)
+        if phase or kind == "start":
+            event["phase"] = phase or "starting"
+        if kind in ("failed", "unknown") or (kind == "rejected" and code):
+            code = diagnostics.failure_code(event.get("timeout"), code, reason)
+            event["failure"] = dict(code=code, label=diagnostics.LABELS[code], origin=origin or "legacy")
+            if origin == "lead":
+                event["failure"].update(memo=memo, at=when)
         if counts:
             event["usage"] = json.loads(counts)
         if model:
@@ -350,7 +411,6 @@ def history(db):
     work_titles = {(t, w): title for t, w, title in db.execute("SELECT task, work, title FROM work_titles")}
     projects = {t: (k, title or k) for t, k, title in db.execute(
         "SELECT task, project, title FROM task_projects LEFT JOIN project_titles USING(project)")}
-    takeovers = {run: dict(reason=reason, at=at) for run, reason, at in db.execute("SELECT run,reason,at FROM takeovers")}
     for r in runs.values():
         if r["task"] in projects:
             r["project"], r["projectTitle"] = projects[r["task"]]
@@ -362,7 +422,7 @@ def history(db):
             r["workTitle"] = work_titles[(r["task"], r["work"])]
         if r["task"] in reports:
             r["assessment"] = json.loads(reports.pop(r["task"]))
-    return list(runs.values())
+    return filter_reports(list(runs.values()))
 
 
 def evaluate(db, task, report):
@@ -454,6 +514,7 @@ def dispatch(args, parser):
     # An explicit legacy script keeps its original protocol, including draft-only stages.
     legacy = args.action == "run" and args.args and not args.args[0].startswith("-")
     script = Path(args.args.pop(0)) if legacy else routing.delegate_script()
+    capture_run = partial(capture, require_plan=args.action == "run" and not legacy)
 
     if args.action == "run":
         # Never interpret flags belonging to the local test command as routing options.
@@ -496,7 +557,7 @@ def dispatch(args, parser):
     if args.action == "code":
         with closing(connect(args.db)) as db:
             try:
-                return coding.execute(db, args, capture, review)
+                return coding.execute(db, args, capture_run, review)
             except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
                 parser.error(str(exc))
 
@@ -505,8 +566,8 @@ def dispatch(args, parser):
         with tempfile.TemporaryFile() as source:
             source.write(sys.stdin.buffer.read())
             source.seek(0)
-            return capture(args.db, args.task, args.work, command, source, args.project, legacy=legacy)
-    return capture(args.db, args.task, args.work, command, project=args.project, legacy=legacy)
+            return capture_run(args.db, args.task, args.work, command, source, args.project, legacy=legacy)
+    return capture_run(args.db, args.task, args.work, command, project=args.project, legacy=legacy)
 
 
 def main():
@@ -541,6 +602,10 @@ def main():
     note = sub.add_parser("explain")
     note.add_argument("run")
     note.add_argument("reason", type=short_reason)
+    cause = sub.add_parser("classify", help="补录未分类的失败原因，保留原始事件")
+    cause.add_argument("run")
+    cause.add_argument("code", choices=sorted(diagnostics.LABELS.keys() - {"unknown"}))
+    cause.add_argument("--reason", required=True, type=short_reason)
     grade = sub.add_parser("assess")
     grade.add_argument("task", type=alias)
     label = sub.add_parser("title")
@@ -579,9 +644,11 @@ def main():
                     takeover(db, args.run, args.reason)
             except ValueError as exc:
                 parser.error(str(exc))
-        elif args.action in ("review", "explain"):
+        elif args.action in ("review", "explain", "classify"):
             try:
-                if args.action == "explain":
+                if args.action == "classify":
+                    classify(db, args.run, args.code, args.reason)
+                elif args.action == "explain":
                     explain(db, args.run, args.reason)
                 else:
                     review(db, args.run, args.decision, args.reason)

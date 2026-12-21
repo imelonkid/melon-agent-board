@@ -30,15 +30,18 @@ python3 board.py serve
 
 画布按任务显示 Codex 和各个分工。点节点查看轮次和事件，点事件跳到对应时刻。执行耗时从启动计到提交或失败，等待验收单独显示在时间轴上。回放按本机入库时间推进，点击「回到最新」恢复跟随。对尚未结束的运行，耗时计算到当前回放位置或最近一次任务事件，无法判断进程是否仍存活。
 
-真实委派统一从 `board.py run` 启动，无需先开网页。建议先按[任务与交接示例](skills/melon-board/references/tasks.md)登记计划。下例调用已配置的 agy，先核实文件和授权。
+真实委派统一从 `board.py run` 启动，无需先开网页。新任务先按[任务与交接示例](skills/melon-board/references/tasks.md)登记计划。下例调用已配置的 agy，先核实文件和授权。
 
 ```sh
+python3 board.py task plan demo-01 <<'JSON'
+{"base":0,"choice":"delegate","goal":"复核项目阶段","reason":"需要独立读取证据","criteria":{"read":"核对说明"},"works":{"docs":{"owner":"Antigravity","criteria":["read"]}}}
+JSON
 python3 board.py run demo-01 docs --cwd . --stage review --require-read README.md <<'TASK'
 只用 read_file 阅读 README.md，概括项目阶段。禁止命令、修改和转派。
 TASK
 ```
 
-`run` 后先写看板选项，再写任务和分工别名，最后是执行参数。隔离工作区用 `run --project-root 原项目目录` 指定项目归属。普通阶段按原样转交执行器。`small`、`unit`、`fix` 必须显式授权文件并在最后传入本机测试命令，详见[受控编码](docs/MODELS.md)。旧的 `code` 命令及显式传入脚本路径的 `run` 保持原语义，仅供兼容。不要重复启动执行器。
+`run` 后先写看板选项，再写任务和分工别名，最后是执行参数。隔离工作区用 `run --project-root 原项目目录` 指定项目归属。内置执行器会检查当前计划和分工。默认按进展动态续期，显式 `--timeout` 固定时限。节点可查看失败分类、重试和接管。详见[事件协议](docs/EVENTS.md)。`small`、`unit`、`fix` 必须显式授权文件并在最后传入本机测试命令，详见[受控编码](docs/MODELS.md)。旧的 `code` 命令及显式传入脚本路径的 `run` 保持原语义，仅供兼容。不要重复启动执行器。
 
 普通委派在任务别名前加上 `--save-prompt` 后，可在本机节点详情展开「委派提示词」，查看这一轮交给脚本的任务原文。正文以明文保存在本机数据库，不进快照。仅用于可留存的内容，敏感任务请移除该参数。
 

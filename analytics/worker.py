@@ -6,7 +6,12 @@ import subprocess
 import sys
 
 from delegation import decision
-from scoring import rankings
+from delegation.core import MAX_EXTENDED_SECONDS
+from delegation.policy import PATCH_MODELS, STAGE_MODELS
+from scoring import MIN_TASKS, delivered, rankings
+
+REPORT_VERSION = 3
+KNOWN_STAGES = STAGE_MODELS.keys() | PATCH_MODELS.keys()
 
 # All changes to business inputs invalidate the previous report, including a
 # reassessment at the same event sequence. Reports never invalidate themselves.
@@ -20,56 +25,105 @@ INSERT OR IGNORE INTO analysis_state(id, revision) VALUES(1, 0);
 CREATE TRIGGER IF NOT EXISTS invalidate_{table}_{action} AFTER {action} ON {table}
 BEGIN UPDATE analysis_state SET revision=revision+1 WHERE id=1; END;
 """ for table in ("events", "assessments", "task_decisions", "task_closures", "takeovers",
-                     "run_engines", "event_timeouts", "model_choices")
+                     "run_engines", "run_routes", "event_diagnostics", "event_timeouts", "model_choices")
     for action in ("INSERT", "UPDATE", "DELETE"))
+
+
+def _timeout_groups(runs):
+    """Count independent tasks at one observed configuration, including successful runs."""
+    groups = defaultdict(lambda: defaultdict(set))
+    for run in runs:
+        events = run["events"]
+        if events[-1]["kind"] not in ("submitted", "accepted", "rejected", "failed"):
+            continue
+        policy = next((e["timeout"] for e in reversed(events) if e.get("timeout")), None)
+        if not policy or policy.get("extra_seconds") or policy.get("reason") == "stopped":
+            continue
+        idle, limit = policy["idle_seconds"], policy["max_seconds"]
+        fixed = policy["mode"] == "fixed" if "mode" in policy else idle == limit
+        key = (run.get("engine", "Antigravity"), run.get("route", {}).get("stage"),
+               policy.get("profile"), policy.get("version"), fixed, idle, limit, policy.get("grace_seconds", 0))
+        sample = groups[key][run["task"]]
+        if policy.get("reason") in ("idle", "limit"):
+            sample.add(policy["reason"])
+
+    observations = []
+    for (agent, stage, profile, version, fixed, idle, limit, grace), samples in groups.items():
+        tasks = sorted(task for task, reasons in samples.items() if reasons)
+        n_idle = sum("idle" in reasons for reasons in samples.values())
+        n_limit = sum("limit" in reasons for reasons in samples.values())
+        suggestion = None
+        if (not fixed and stage in KNOWN_STAGES and len(samples) >= MIN_TASKS and len(tasks) >= 2
+                and len(tasks) * 10 >= len(samples) * 3):
+            if n_idle > n_limit:
+                field, current, proposal = "idle", idle, min(idle + 120, limit - grace)
+            else:
+                field, current, proposal = "limit", limit, min(limit + 300, MAX_EXTENDED_SECONDS)
+            if proposal > current:
+                suggestion = {"field": field, "from": current, "to": proposal}
+        observations.append(dict(agent=agent, stage=stage, profile=profile, version=version, fixed=fixed,
+                                 idleSeconds=idle, limitSeconds=limit, samples=len(samples), tasks=tasks,
+                                 timeouts=len(tasks), idle=n_idle, limit=n_limit, suggestion=suggestion))
+    return observations
 
 
 def metrics(runs, tasks):
     choices = Counter(t["mode"] for t in tasks)
     engines = defaultdict(Counter)
+    failures = defaultdict(Counter)
     for run in runs:
-        count = engines[run.get("engine", "Antigravity")]
+        agent = run.get("engine", "Antigravity")
+        count = engines[agent]
         count["rounds"] += 1
         end = run["events"][-1]["kind"]
         if end in ("accepted", "rejected", "failed", "unknown", "submitted"):
             count[end] += 1
+        count["delivered"] += int(delivered(run))
+        fault = run["events"][-1].get("failure")
+        if fault or end in ("failed", "unknown"):
+            failures[agent][fault["code"] if fault else end] += 1
         count["takeovers"] += int("takeover" in run)
         count["timeouts"] += int(any(e.get("timeout", {}).get("reason") in ("idle", "limit")
                                       for e in run["events"]))
     groups = defaultdict(list)
     grades = rankings(runs)
     for grade in grades:
-        if grade["eligible"] and grade["stage"]:
+        if grade["eligible"] and grade["stage"] in KNOWN_STAGES:
             groups[grade["category"],grade["stage"]].append(grade)
     suggestions = []
     for (category, stage), peers in groups.items():
         if len(peers) >= 2 and peers[0]["score"] > peers[1]["score"]:
             suggestions.append(dict(category=category, stage=stage, candidate=peers[0], comparison=peers[1]))
     return dict(choices=choices, closed=sum(t["closed"] for t in tasks),
-                engines=engines, models=grades, suggestions=suggestions)
+                engines={a: dict(c, failures=failures[a]) for a, c in engines.items()},
+                models=grades, suggestions=suggestions, timeoutGroups=_timeout_groups(runs))
 
 
 def refresh(db, history):
     # Keep the read transaction short. A slower worker cannot publish over newer inputs.
     with db:
         db.execute("BEGIN")
-        revision, completed = db.execute("SELECT revision,completed FROM analysis_state").fetchone()
-        if revision == completed:
+        state = latest(db)
+        if not state["stale"]:
             return
+        revision = state["revision"]
         runs = history(db)
         tasks = decision.summary(db)
-    report = metrics(runs, tasks)
+    report = dict(metrics(runs, tasks), algorithmVersion=REPORT_VERSION)
     with db:
         db.execute("""UPDATE analysis_state SET completed=?, updated=CURRENT_TIMESTAMP, report=?
-                      WHERE revision=? AND completed IS NOT ?""",
-                   (revision, json.dumps(report), revision, revision))
+                      WHERE revision=? AND completed IS ?""",
+                   (revision, json.dumps(report), revision, state["completed"]))
 
 
 def latest(db):
     rev, done, updated, data = db.execute(
         "SELECT revision,completed,updated,report FROM analysis_state").fetchone()
-    return dict(revision=rev, completed=done, updated=updated, stale=rev != done,
-                report=json.loads(data) if data else None)
+    report = json.loads(data) if data else None
+    if report and report.get("algorithmVersion") != REPORT_VERSION:
+        report = None
+    return dict(revision=rev, completed=done, updated=updated, stale=rev != done or report is None,
+                report=report)
 
 
 def schedule(path):

@@ -100,10 +100,12 @@ def _stale(plans, version, work):
     return any(_context(plan, work) != original for rev, plan in plans.items() if rev > version)
 
 
-def record_run(db, task, work, run, *, author=None):
+def record_run(db, task, work, run, *, author=None, require_plan=False):
     """Called in the same transaction as the start event, before spawning."""
     current = _current(db, task)
     if current is None:
+        if require_plan:
+            raise ValueError("请先使用 task plan 登记决策、分工和验收项，再执行 run")
         return  # Legacy task. Never infer a past decision from a later plan.
     version, mode = current
     if _closed(db, task) or mode not in ("delegate", "hybrid"):

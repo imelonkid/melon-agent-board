@@ -64,6 +64,13 @@ def timeout_policy(profile):
     return 0, idle, idle*2, {"review":120, "implement":180, "complex":300, "assets":300}[profile]
 
 
+def add_timeout_options(parser):
+    parser.add_argument("--timeout", type=int, help="固定总时限（秒），不动态续时")
+    parser.add_argument("--timeout-profile", choices=IDLE_SECONDS, help="独立于模型的超时档位")
+    parser.add_argument("--idle-timeout", type=int, help="无进展时限（秒）")
+    parser.add_argument("--max-timeout", type=int, help="总时限（秒），默认无进展时限的两倍")
+
+
 def apply_timeout(args, parser):
     args.grace = 0
     args.version = None
@@ -73,7 +80,7 @@ def apply_timeout(args, parser):
         args.idle_timeout = args.max_timeout = args.timeout
     else:
         profile = ("complex" if args.stage in ("complex", "rework", "swarm")
-                   else "implement" if args.edit else "review")
+                   else "implement" if getattr(args, "edit", None) else "review")
         args.timeout_profile = args.timeout_profile or profile
         if args.idle_timeout is None:
             args.version, args.idle_timeout, limit, grace = timeout_policy(args.timeout_profile)

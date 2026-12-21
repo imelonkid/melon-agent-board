@@ -67,7 +67,23 @@ class DispatchTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root/"calls").read_text().splitlines()]
 
+    def plan(self, task, work):
+        board.decision.update(self.connection, task, "plan", dict(
+            base=0, choice="delegate", goal="核对范围", reason="需要独立执行",
+            criteria={"check": "通过检查"}, works={work: dict(owner="执行者", criteria=["check"])}))
+
+    def test_decide_before_dispatch(self):
+        for flags in [("--stage", "review", "--cwd", str(self.root)),
+                      ("--stage", "unit", *self.options, *self.check)]:
+            with self.subTest(flags=flags):
+                result = self.cli("run", "task", "work", *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("task plan", result.stderr)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertFalse(board.history(self.connection))
+
     def test_single_capture_and_no_default_prompt_storage(self):
+        self.plan("task", "review")
         flags = ["--cwd", str(self.root), "--stage", "review", "--conversation", "t1"]
         result = self.cli("run", "--project", "demo", "task", "review", *flags)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -82,6 +98,8 @@ class DispatchTests(unittest.TestCase):
         for action, stage in [("run", "unit"), ("code", "small")]:
             with self.subTest(action=action):
                 self.file.write_text("before")
+                if action == "run":
+                    self.plan(stage, "change")
                 result = self.cli(action, "--project", "demo", stage, "change", "--stage="+stage,
                                   *self.options, *self.check)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -107,6 +125,7 @@ class DispatchTests(unittest.TestCase):
             board.review(self.connection, run["run"], "accepted")
 
     def test_rejected_patch_does_not_write(self):
+        self.plan("task", "change")
         result = self.cli("run", "task", "change", "--stage", "fix",
                           *self.options, *self.check, verdict="fail")
         self.assertNotEqual(result.returncode, 0)
@@ -114,6 +133,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.file.read_text(), "before")
 
     def test_missing_terminal_fails_even_when_child_exits_zero(self):
+        self.plan("task", "change")
         self.script.write_text("print('{\"event\":\"init\"}')")
         result = self.cli("run", "task", "change", "--cwd", str(self.root), "--stage", "review")
         self.assertNotEqual(result.returncode, 0)

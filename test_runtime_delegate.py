@@ -187,6 +187,7 @@ class DelegateTest(unittest.TestCase):
         code, events = self.launch("read", "--require-read", "README.md")
         self.assertEqual(code, 0, events)
         self.assertEqual([e["event"] for e in events], ["init", "step_update", "step_update", "result"])
+        self.assertEqual([e["phase"] for e in events], ["waiting", "reading", "waiting", "responding"])
         self.assertEqual(events[2]["file"], "README.md")
         self.assertEqual(events[-1]["tools"], ["read_file"])
         self.assertEqual(events[-1]["outcome"], "待复核")
@@ -219,13 +220,18 @@ class DelegateTest(unittest.TestCase):
                 self.assertEqual(events[-1]["conversation_id"], "turn1")
 
     def test_cli_success_is_insufficient(self):
-        for case in ("denied", "empty", "missing", "crossed", "wrong_dir", "failed",
-                     "error", "exit", "malformed", "skipped"):
+        for case, failure in (("denied", "permission"), ("empty", "evidence"), ("missing", "protocol"),
+                              ("crossed", "protocol"), ("wrong_dir", "protocol"), ("failed", "execution"),
+                              ("error", "execution"), ("exit", "execution"), ("malformed", "protocol"),
+                              ("skipped", "evidence")):
             with self.subTest(case=case):
                 code, events = self.launch(case, "--require-tool", "read_file")
                 self.assertNotEqual(code, 0)
                 self.assertTrue(events[-1]["problems"])
                 self.assertEqual(events[-1]["outcome"], "未完成")
+                self.assertEqual(events[-1]["failure_code"], failure)
+                self.assertEqual(events[-1]["engine"], "agy")
+                self.assertFalse(events[-1]["response"])
 
     def test_missing_conversation_before_init(self):
         code, events = self.launch("lost", "--conversation", "turn1")
@@ -593,7 +599,19 @@ class DelegateTest(unittest.TestCase):
             assert "MELON_BOARD_POLICY" not in os.environ
             assert "FAKE_VALUE" not in os.environ
             assert "$(touch unexpected)" in sys.stdin.read()
+            assert "--verbose" in sys.argv and "stream-json" in sys.argv
             response = dict(type="result", result="reviewed", usage=dict(input_tokens=3, output_tokens=7))
+            if "qwen-test" in sys.argv:
+                for mid in ["m1", "m1", "m2"]:
+                    msg = dict(id=mid, content=[dict(type="text", text="hidden_payload")])
+                    print(json.dumps(dict(type="assistant", message=msg)), flush=True)
+            if "qwen-wrong" in sys.argv:
+                response["model"] = "qwen3.8-flash"
+            if "qwen-auth" in sys.argv:
+                response.update(is_error=True, result="authentication required hidden_payload")
+            if "qwen-timeout" in sys.argv:
+                import time
+                time.sleep(10)
             if "qwen4-max" in sys.argv:
                 response["usage"]["total_tokens"] = 12
                 response["model"] = "qwen4-max"
@@ -620,6 +638,22 @@ class DelegateTest(unittest.TestCase):
             else:
                 self.assertNotIn("selected_model", events[1])
                 self.assertNotIn("total_tokens", events[1]["usage"])
+
+        code, events = self.launch("timer_default", "--stage", "review", "--engine", "claude",
+                                   "--model", "qwen-test", extra_env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual([e["phase"] for e in events], ["waiting", "responding", "responding", "responding"])
+        self.assertEqual(events[0]["timeout"]["mode"], "dynamic")
+        self.assertEqual(events[0]["timeout"]["profile"], "review")
+        for model, flags, failure in (("qwen-wrong", [], "model_mismatch"), ("qwen-auth", [], "auth"),
+                                      ("qwen-timeout", ["--timeout", "1"], "timeout_limit"),
+                                      ("qwen-timeout", ["--idle-timeout", "1"], "timeout_idle")):
+            code, events = self.launch("timer_default", "--stage", "review", "--engine", "claude",
+                                       "--model", model, *flags, extra_env=env)
+            self.assertEqual(code, 1, events)
+            self.assertEqual(events[-1]["engine"], "claude")
+            self.assertEqual(events[-1]["failure_code"], failure)
+            self.assertEqual(events[-1]["response"], "")
 
     def test_patch_models(self):
         for stage in ("small","unit","fix"):
@@ -676,6 +710,59 @@ class DelegateTest(unittest.TestCase):
             now.return_value = 9
             self.assertEqual(timer.check(), "stopped")
 
+    def test_cumulative_extensions_cannot_exceed_one_day(self):
+        args = mock.Mock(idle_timeout=60, max_timeout=85800, grace=0, version=1, timeout_profile="review")
+        with mock.patch.object(core.time, "monotonic", return_value=0) as now, mock.patch.object(core, "emit"):
+            timer = core.Deadline(args, mock.Mock(side_effect=[(600, 0), (900, 0), (900, 1)]))
+            timer.check()
+            self.assertEqual(timer.limit, 86400)
+            now.return_value = 2
+            with self.assertRaises(core.ControlError):
+                timer.check()
+            self.assertEqual(timer.limit, 86400)
+            now.return_value = 4
+            self.assertEqual(timer.check(), "stopped")
+
+    def test_shared_deadline_progress_and_controls(self):
+        with mock.patch.object(core.time, "monotonic", return_value=0) as now, mock.patch.object(core, "emit") as emit:
+            args = mock.Mock(idle_timeout=5, max_timeout=12, grace=2, version=1, timeout_profile="review")
+            timer = core.Deadline(args)
+            now.return_value = 3
+            timer.response("codex", "id-1")
+            self.assertEqual(timer.end, 8)
+            now.return_value = 6
+            timer.response("codex", "id-1")
+            timer.response("codex", None)
+            self.assertEqual(timer.end, 8)
+            emit.assert_called_once()
+            now.return_value = 8
+            self.assertIsNone(timer.check())
+            self.assertEqual(timer.end, 10)
+            now.return_value = 10
+            self.assertEqual(timer.check(), "idle")
+            self.assertEqual([c.args[0] for c in emit.call_args_list], ["step_update", "timeout_update"])
+
+            now.return_value = 0
+            timer = core.Deadline(args)
+            for t in (4, 8, 11):
+                now.return_value = t
+                timer.response("claude", str(t))
+            self.assertEqual(timer.end, 12)
+            now.return_value = 12
+            self.assertEqual(timer.check(), "limit")
+
+            now.return_value = 0
+            args.max_timeout = 5
+            control = mock.Mock(return_value=(300, 0))
+            timer = core.Deadline(args, control)
+            now.return_value = 3
+            timer.response("codex", "id-2")
+            self.assertIsNone(timer.check())
+            self.assertEqual((timer.end, timer.limit, timer.extra), (5, 5, 0))
+            control.return_value = (300, 1)
+            now.return_value = 4
+            self.assertEqual(timer.check(), "stopped")
+
     def test_dynamic_defaults(self):
         for seconds, flags in [(300, ["--stage", "review"]),
                                (600, ["--stage", "implement", "--edit", "f"]),
@@ -686,7 +773,7 @@ class DelegateTest(unittest.TestCase):
                 env["FAKE_EXPECT_MODEL"] = "gemini-4-neon-" + ("medium" if seconds == 600 else "high")
             code, events = self.launch("timer_default", *flags, extra_env=env)
             self.assertEqual(code, 0, events)
-            self.assertEqual(events[0]["timeout"], dict(idle_seconds=seconds, max_seconds=seconds*2,
+            self.assertEqual(events[0]["timeout"], dict(mode="dynamic", idle_seconds=seconds, max_seconds=seconds*2,
                                                        deadline_seconds=seconds, version=0, extra_seconds=0,
                                                        controllable=False, grace_used=False,
                                                        profile=flags[1], grace_seconds={300:120,600:180,900:300,1200:300}[seconds]))
@@ -701,6 +788,7 @@ class DelegateTest(unittest.TestCase):
             self.assertEqual(code, 1, events)
             policy = events[-1]["timeout"]
             self.assertEqual(policy["reason"], reason)
+            self.assertEqual(events[-1]["failure_code"], "timeout_" + reason)
             self.assertLessEqual(policy["deadline_seconds"], 3)
             if reason == "idle":
                 self.assertLess(policy["deadline_seconds"], 3)

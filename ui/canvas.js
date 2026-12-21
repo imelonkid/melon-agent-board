@@ -56,9 +56,24 @@ const rateText=v=>{
 }
 const pctInt=(known,total)=>total?`${Math.round(known*100/total)}%`:'—'
 const duration=n=>[Math.floor(n/60000),Math.floor(n/1000)%60].map(v=>String(v).padStart(2,'0')).join(':')
+const phases={starting:'启动中',reading:'读取材料',tool:'执行工具',waiting:'等待响应',responding:'接收响应'}
+const timeoutReasons={idle:'无进展超时',limit:'总时限超时',stopped:'已人工停止'}
+const timeoutOf=r=>r.events.findLast(e=>e.timeout)?.timeout
+const failureOf=r=>r.events.findLast(e=>e.failure)?.failure
+const failureLabel=r=>failureOf(r)?.label||timeoutReasons[timeoutOf(r)?.reason]||
+  ({failed:'失败未分类',rejected:'验收未通过',unknown:'状态未知'}[status(r)])
+const stateLabel=r=>failureLabel(r)||phases[r.events.at(-1).phase]||labels[status(r)]
+const fixed=t=>t.mode?t.mode==='fixed':t.max_seconds===t.idle_seconds
+// Match scoring.delivered even for snapshots containing obsolete per-run scores.
+const delivered=r=>['accepted','rejected'].includes(status(r))&&!r.takeover&&
+  r.events.some(e=>e.kind==='submitted')&&!r.events.some(e=>
+    ['failed','unknown'].includes(e.kind)||e.failure||e.timeout?.reason)
+const runScore=(r,report)=>delivered(r)?report?.scores?.[r.run]:null
+const graded=a=>isNum(a.report?.score)&&a.runs.some(delivered)
+const engine=r=>r?.engine||(r?'Antigravity':'待启动')
 const modelName=r=>done(r)?.selected_model||'未记录'
 const taskLabel=r=>({start:'执行中',step:'执行中',init:'执行中',submitted:'待复核',accepted:'已验收'}[status(r)]||'需处理')
-const summarize=(task,runs)=>{
+const summarize=(task,runs,closed)=>{
   const first=runs[0].events[0].ms
   const elapsed=Math.max(...runs.map(r=>r.events.at(-1).ms))-first
   const totals=runs.map(r=>usage(r)?.total_tokens).filter(isNum)
@@ -66,10 +81,10 @@ const summarize=(task,runs)=>{
   const agyComplete=runs.length>0&&totals.length===runs.length
   const byWork=new Map(runs.map(r=>[r.work,r]))
   const initial=[...new Map([...runs].reverse().map(r=>[r.work,r])).values()]
-  const pending=[...byWork.values()].filter(r=>status(r)!=='accepted')
+  const pending=closed?[]:[...byWork.values()].filter(r=>status(r)!=='accepted')
   const latest=[...byWork.values()].map(status)
-  const state=latest.every(k=>k==='accepted')?'已验收':latest.some(k=>['rejected','failed','unknown'].includes(k))?'需处理':latest.includes('submitted')?'待复核':'执行中'
-  const color={'已验收':palette.accepted,'需处理':palette.failed,'待复核':palette.submitted,'执行中':palette.init}[state]
+  const state=latest.every(k=>k==='accepted')?'已验收':closed?'已结项':latest.some(k=>['rejected','failed','unknown'].includes(k))?'需处理':latest.includes('submitted')?'待复核':'执行中'
+  const color={'已结项':palette.init,'已验收':palette.accepted,'需处理':palette.failed,'待复核':palette.submitted,'执行中':palette.init}[state]
   const report=runs.find(r=>r.assessment)?.assessment
   const leadTokens=isNum(report?.lead_tokens)?report.lead_tokens:null
   const baselineTokens=isNum(report?.baseline_tokens)&&report.baseline_tokens>0?report.baseline_tokens:null
@@ -112,7 +127,7 @@ const app=Vue.createApp({
     menu:[['home','总览','layout'],['history','任务中心','layers'],['documents','任务交接','list'],['policy','代理策略','tree'],['analysis','数据分析','bars']],
     documents:seed.documents||[],analysis:seed.analysis,
     strategy:seed.strategy,policyTab:0,finding:null,
-    grading:'全部',
+    grading:'全部',failureFilter:'',now:Date.now(),
     category:'',modelFilter:'',plotMode:0,periodOnly:false,
     screen:'home',detail:false,collapsed:innerWidth<1080,filter:'',scope:'全部',ranks:seed.rankings,traceZoom:1,
     tokens:[['input_tokens','输入'],['output_tokens','输出'],['thinking_tokens','思考'],['cache_read_tokens','缓存读取'],['total_tokens','总计']],
@@ -133,11 +148,12 @@ const app=Vue.createApp({
         if(!groups.has(r.task))groups.set(r.task,[])
         groups.get(r.task).push(r)
       }
-      return [...groups].reverse().map(([name,rs])=>summarize(name,rs))
+      const closed=new Set(this.documents.filter(d=>d.closed).map(d=>d.task))
+      return [...groups].reverse().map(([name,rs])=>summarize(name,rs,closed.has(name)))
     },
     subtitle(){
       const count=this.summaries.length
-      if(this.screen==='home')return count?(this.focusTasks.length?'当前有 '+this.focusTasks.length+' 项任务需要跟进':'已接入的分工均已验收')+'　·　近期 '+this.recent.length+' 个任务，'+this.graded.length+' 个已评分':'等待首次委派'
+      if(this.screen==='home')return count?(this.focusTasks.length?'当前有 '+this.focusTasks.length+' 项任务需要跟进':'暂无待跟进的任务')+'　·　近期 '+this.recent.length+' 个任务，'+this.graded.length+' 个已评分':'等待首次委派'
       if(this.screen==='documents')return this.documents.length+' 份任务文档 · 决策、验收项与交付证据'
       if(this.screen==='history')return '显示 '+this.shown.length+' / '+count+' 个任务，按启动时间倒序'
       if(this.screen==='analysis')return '最近 '+this.recent.length+' 个任务 · '+this.recentRuns.length+' 轮委派'
@@ -151,23 +167,46 @@ const app=Vue.createApp({
     reviewStatus(){return this.strategy.stale?'规则或任务已更新，旧诊断已失效。':'暂无主控诊断。'},
     evidenceStats(){
       const tasks=this.summaries, n=tasks.length
-      return [['已评分任务',tasks.filter(a=>a.report).length,n],
+      return [['已评分任务',tasks.filter(graded).length,n],
         ['已报用量的轮次',tasks.reduce((s,a)=>s+a.covered,0),this.rows.length],
         ['主控用量已知',tasks.filter(a=>a.leadTokens!=null).length,n],
         ['有节约率基线',tasks.filter(a=>a.gptSaved!=null||a.totalSaved!=null).length,n]]
     },
+    failureOptions(){return [...new Set(this.rows.map(failureLabel).filter(Boolean))]},
+    reliability(){
+      const all=new Map(['Codex','Claude Code','Antigravity'].map(name=>[name,[]]))
+      for(const r of this.recentRuns){
+        if(!all.has(engine(r)))all.set(engine(r),[])
+        all.get(engine(r)).push(r)
+      }
+      return [...all].map(([name,runs])=>({
+        name,count:runs.length,delivered:runs.filter(delivered).length,
+        failed:runs.filter(r=>status(r)==='failed'||(status(r)==='rejected'&&failureOf(r))).length,
+        causes:runs.reduce((counts,r)=>{
+          const label=failureLabel(r)
+          if(label&&(failureOf(r)||status(r)==='failed'))counts.set(label,(counts.get(label)||0)+1)
+          return counts
+        },new Map()),
+        timeouts:runs.filter(r=>['idle','limit'].includes(timeoutOf(r)?.reason)).length,
+        unknown:runs.filter(r=>status(r)==='unknown').length,
+        pending:runs.filter(r=>status(r)==='submitted').length,
+        active:runs.filter(r=>!done(r)).length,
+        takeovers:runs.filter(r=>r.takeover).length
+      }))
+    },
+    timeoutGroups(){return !this.analysis?.stale?this.analysis?.report?.timeoutGroups||[]:[]},
     scopes(){
-      return ['全部','执行中','待复核','需处理','已验收','待评分']
+      return ['全部','执行中','待复核','需处理','已验收','已结项','待评分']
         .map(name=>({name,count:this.summaries.filter(a=>this.inScope(a,name)).length}))
         .filter(s=>s.name==='全部'||s.name===this.scope||(s.count>0&&(s.name!=='已验收'||s.count<this.summaries.length)))
     },
     policies(){
-      const categories=new Set(this.summaries.filter(a=>a.report).map(a=>a.report.category))
+      const categories=new Set(this.summaries.filter(graded).map(a=>a.report.category))
       return [...categories].map(name=>{
         const options=this.ranks.filter(r=>r.category===name)
-        const suggested=this.analysis?.stale?null:this.analysis?.report?.suggestions.find(s=>s.category===name)?.candidate
+        const suggested=this.analysis?.stale?null:this.analysis?.report?.suggestions?.find(s=>s.category===name)?.candidate
         const winner=options.find(r=>r.model===suggested?.model && r.agent===suggested.agent && r.stage===suggested.stage)
-        return {name,options,winner,total:this.summaries.filter(a=>a.report?.category===name).length}
+        return {name,options,winner,total:this.summaries.filter(a=>graded(a)&&a.report.category===name).length}
       })
     },
     found(){return this.summaries.filter(a=>this.matchesTask(a,this.lookup))},
@@ -215,21 +254,23 @@ const app=Vue.createApp({
       const groups=new Map()
       for(const a of this.recent){
         for(const r of a.runs){
-          const name=modelName(r)
-          if(!groups.has(name))groups.set(name,{name,items:[],scores:new Map()})
-          const g=groups.get(name)
+          if(!delivered(r))continue
+          const name=modelName(r),agent=engine(r),stage=r.route?.stage||'阶段未知'
+          const key=JSON.stringify([agent,stage,name])
+          if(!groups.has(key))groups.set(key,{name,agent,stage,items:[],scores:new Map()})
+          const g=groups.get(key)
           g.items.push(r)
-          if(a.report&&name!=='未记录'){
+          if(graded(a)&&name!=='未记录'&&isNum(runScore(r,a.report))){
             if(!g.scores.has(a.task))g.scores.set(a.task,[])
             g.scores.get(a.task).push(a.report.scores[r.run])
           }
         }
       }
-      return [...groups.values()].map(({name,items,scores})=>{
+      return [...groups.values()].map(({name,agent,stage,items,scores})=>{
         const values=items.map(r=>usage(r)?.total_tokens).filter(isNum)
         const times=items.filter(done).map(r=>done(r).ms-r.events[0].ms)
         const avg=xs=>xs.reduce((sum,x)=>sum+x,0)/xs.length
-        return {name,tasks:new Set(items.map(r=>r.task)).size,count:items.length,known:values.length,
+        return {name,agent,stage,tasks:new Set(items.map(r=>r.task)).size,count:items.length,known:values.length,
           tokens:values.length?values.reduce((s,v)=>s+v,0):null,avg:times.length?duration(avg(times)):'—',
           score:scores.size?avg([...scores.values()].map(avg)).toFixed(1):'—'}
       })
@@ -241,12 +282,13 @@ const app=Vue.createApp({
         text:this.plotMode?duration(a.elapsed):a.report.score}))
     },
     points(){return this.series.map(v=>v.x+','+v.y).join(' ')},
-    graded(){return this.recent.filter(a=>a.report)},
+    graded(){return this.recent.filter(graded)},
     active(){return this.summaries.find(a=>a.task===this.task)},
     report(){return this.active?.report},
     shown(){
-      if(this.screen==='home')return this.summaries.filter(a=>!a.pending.length).sort((a,b)=>b.last-a.last).slice(0,5)
+      if(this.screen==='home')return this.summaries.filter(a=>a.state==='已验收').sort((a,b)=>b.last-a.last).slice(0,5)
       return (this.periodOnly?this.recent:this.summaries).filter(a=>this.matchesTask(a,this.filter)&&this.inScope(a,this.scope)&&this.inScope(a,this.grading)&&
+        (!this.failureFilter||a.runs.some(r=>failureLabel(r)===this.failureFilter))&&
         (!this.category||(a.report?.category||'待分类')===this.category)&&(!this.modelFilter||a.models.includes(this.modelFilter)))
     },
     metrics(){
@@ -285,9 +327,20 @@ const app=Vue.createApp({
         .filter(m=>(m.name+' '+m.work).toLowerCase().includes(q))
     },
     first(){return this.runs[0]?.events[0].ms??0},
+    // Replay spans execution events only. Late lead notes belong to the latest view.
     last(){return this.runs.reduce((m,r)=>Math.max(m,r.events.at(-1).ms),this.first)},
     at(){return this.cursor??this.last},
-    visible(){return this.runs.map(r=>({...r,events:r.events.filter(e=>e.ms<=this.at)})).filter(r=>r.events.length)},
+    visible(){
+      if(this.cursor===null)return this.runs
+      return this.runs.map(r=>{
+        const events=r.events.filter(e=>e.ms<=this.at).map(e=>
+          Date.parse(e.failure?.at)>this.at?{...e,failure:null}:e)
+        const takeover=Date.parse(r.takeover?.at)<=this.at?r.takeover:null
+        const route=events.some(e=>e.kind==='init')?r.route:null
+        return {task:r.task,work:r.work,workTitle:r.workTitle,run:r.run,engine:r.engine,
+          retryOf:r.retryOf,route,takeover,events}
+      }).filter(r=>r.events.length)
+    },
     visibleUsage(){
       const values=this.visible.map(r=>usage(r)?.total_tokens).filter(isNum)
       return {tokens:values.length?values.reduce((a,b)=>a+b):null,covered:values.length}
@@ -297,13 +350,19 @@ const app=Vue.createApp({
       const visible=new Map(this.visible.map(r=>[r.run,r]))
       const children=this.runs.map(({run},i)=>{
         const r=visible.get(run)
-        const state=r?status(r):'future',tool=r?.events.findLast(e=>e.tool)?.tool
-        return {id:run,name:this.names[i],record:r,state,label:labels[state],color:palette[state],
-          note:tool?'最近工具 · '+tool:r?this.eventName(r.events.at(-1)):'尚未启动',
+        const state=r?status(r):'future',last=r?.events.at(-1),limit=r&&timeoutOf(r)
+        const original=visible.get(r?.retryOf)
+        const retry=r&&this.visible.find(a=>a.retryOf===run&&status(a)==='accepted')
+        const relation=original?'重试 R'+this.ordinal(original):retry?'R'+this.ordinal(retry)+' 重试通过':''
+        const deadline=limit?(fixed(limit)?'固定':'动态')+'期限 '+duration(limit.deadline_seconds*1000):''
+        const notes=[r?.takeover?'主控已接管':'',relation,deadline].filter(Boolean)
+        return {id:run,name:this.names[i],record:r,state,label:r?stateLabel(r):labels.future,color:palette[state],
+          engine:engine(r),limit,original,retry,relation,deadline,
+          note:notes.join(' · ')||last?.tool||last?.reason||(r?this.eventName(last):'尚未启动'),
           elapsed:r?this.elapsed(r):0,x:488,y:i*rowPitch,...this.offsets[i+1]}
       })
       const accepted=children.filter(n=>n.state==='accepted').length
-      return [{id:'root',name:this.active?.title,label:'主控',color:'var(--ink)',note:'已委派 '+visible.size+' 次 · 已验收 '+accepted+' 次',
+      return [{id:'root',engine:'Codex',name:this.active?.title,label:'主控',color:'var(--ink)',note:'已委派 '+visible.size+' 次 · 已验收 '+accepted+' 次',
         x:0,y:rowPitch*(children.length-1)/2,...this.offsets[0]},...children]
     },
     stats(){
@@ -341,14 +400,14 @@ const app=Vue.createApp({
       document.documentElement.dataset.theme=v.toLowerCase()
     },
     searchTasks(){const text=this.lookup;this.center();this.filter=text},
-    stateLabel:r=>labels[status(r)],
+    stateLabel,runScore,gradedTask:graded,fixed,engine,failureOf,
     matchesTask(a,query){return [a.task,a.title,a.report?.category||'待分类',...a.models,...a.runs.flatMap(r=>[r.work,r.workTitle])].join(' ').toLowerCase().includes(query.trim().toLowerCase())},
     inScope(a,s){
       if(s==='全部')return true
       if(s==='待跟进')return !!a.pending.length
-      if(s==='已验收')return !a.pending.length
-      if(s==='待评分')return !a.report&&a.runs.every(r=>['accepted','failed','rejected'].includes(status(r)))
-      if(s==='已评分')return !!a.report
+      if(s==='已验收'||s==='已结项')return a.state===s
+      if(s==='待评分')return !a.report&&a.runs.some(delivered)&&a.runs.every(r=>['accepted','failed','rejected','unknown'].includes(status(r)))
+      if(s==='已评分')return graded(a)
       return a.pending.some(r=>taskLabel(r)===s)
     },
     center(scope='全部'){this.go('history');if(scope==='已评分')this.grading=scope;else this.scope=scope},
@@ -356,7 +415,7 @@ const app=Vue.createApp({
     returnToTasks(){this.go('history',true)},
     go(screen,keep=false){
       if(innerWidth<=980)this.collapsed=true
-      if(!keep&&screen!=='task'){this.filter='';this.scope='全部';this.grading='全部';this.modelFilter='';this.category='';this.periodOnly=false}
+      if(!keep&&screen!=='task'){this.filter='';this.scope='全部';this.grading='全部';this.modelFilter='';this.failureFilter='';this.category='';this.periodOnly=false}
       this.latest();this.screen=screen;this.detail=false;this.query='';this.lookup=''
     },
     openTask(task){this.go('task');this.task=task;this.reset();this.view=0;this.traceZoom=1},
@@ -364,10 +423,13 @@ const app=Vue.createApp({
     inspectRun(r){this.tab(true);this.pickRun(r)},
     pickRun(r){this.pick(this.runs.findIndex(a=>a.run===r.run)+1)},
     color:k=>palette[k],
-    eventName:e=>({start:'开始委派',init:'会话初始化',step:e.tool||'步骤更新',submitted:'提交结果 · 待复核'}[e.kind]||labels[e.kind]),
+    eventName:e=>e.failure?.label||timeoutReasons[e.timeout?.reason]||e.timeout?.update||[phases[e.phase],e.tool].filter(Boolean).join(' · ')||({start:'开始委派',init:'会话初始化',step:e.tool||'步骤更新',submitted:'提交结果 · 待复核'}[e.kind]||labels[e.kind]),
     stamp:n=>new Date(n-new Date(n).getTimezoneOffset()*60000).toISOString().replace('T',' ').slice(0,23),
     duration,
-    elapsed(r){return (done(r)?.ms??this.at)-r.events[0].ms},
+    elapsed(r){
+      const clock=this.cursor===null&&this.live?Math.max(this.now,this.at):this.at
+      return (done(r)?.ms??clock)-r.events[0].ms
+    },
     result:r=>done(r)?.kind==='submitted'?'脚本检查通过':labels[done(r)?.kind??status(r)],
     verdict:r=>done(r)?.kind==='submitted'?labels[status(r)]:'尚无结论',
     reset(){this.latest();this.chosen=1;this.query='';this.layout()},
@@ -421,7 +483,7 @@ const app=Vue.createApp({
         const res=await fetch('/events',{signal:AbortSignal.timeout(3000)})
         if(!res.ok)throw Error()
         const text=await res.text()
-        this.offline=false
+        this.offline=false;this.now=Date.now()
         if(text!==this.previous){
           const {runs,rankings,strategy,documents,analysis}=JSON.parse(text)
           this.documents=documents||[];this.analysis=analysis
@@ -512,7 +574,9 @@ app.component('run-prompt',{
   </details>`
 })
 app.component('icon',{props:['name'],data:()=>({paths}),template:'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="paths[name]"/></svg>'})
-app.component('brand',{props:['root'],template:`<svg width="23" height="23" viewBox="0 0 24 24">
-<g v-if="root"><rect width="24" height="24" rx="7" fill="#253654"/><path d="m6 8 4 4-4 4m6 0h6" stroke="white" fill="none" stroke-width="2"/></g>
+app.component('brand',{props:['engine'],template:`<svg width="23" height="23" viewBox="0 0 24 24">
+<g v-if="engine==='Codex'"><rect width="24" height="24" rx="7" fill="#253654"/><path d="m6 8 4 4-4 4m6 0h6" stroke="white" fill="none" stroke-width="2"/></g>
+<g v-else-if="engine==='Claude Code'" stroke="#d97750" stroke-width="3" stroke-linecap="round"><path d="M12 3v18M3 12h18M5 5l14 14M19 5L5 19"/></g>
+<g v-else-if="engine!=='Antigravity'" stroke="currentColor" fill="none" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="4"/><path d="M8 10v4m8-4v4"/></g>
 <g v-else fill="none"><path d="M2 19Q6 17 9 7T16 7Q19 16 22 19" stroke="#4a79eb" stroke-width="4"/><path d="M13 3Q17 6 18 13" stroke="#20b88b" stroke-width="3"/></g></svg>`})
 app.mount('#app')

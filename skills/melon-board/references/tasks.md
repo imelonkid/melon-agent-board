@@ -4,6 +4,14 @@
 
 ## 决策
 
+先比较直做与拆分的代价，再确定必要角色，最后才选执行端。用 reason 说明每项委派带来的收益或直做依据，跨模块任务记录 risk 与验收范围。没有人数要求。直做示例不会启动模型。
+
+```sh
+python3 "$BOARD" task plan copy-01 <<'JSON'
+{"base":0,"choice":"direct","goal":"校对一行提示","reason":"主控能直接核对文案，另行交接无收益"}
+JSON
+```
+
 先判断任务和各子项的规模与风险，选 direct（主控直做）、delegate（委派）、hybrid（部分委派）或 blocked（受阻）。仅 delegate 和 hybrid 需要填写 works。每个分工引用稳定验收项。初始 base 为 0，改派前用 show 读取当前 revision，以此为 base 提交完整新计划。已结项的任务不可重开。
 
 ```sh
@@ -13,7 +21,7 @@ JSON
 python3 "$BOARD" task input example-01 docs
 ```
 
-input 返回该项的必要摘要。主控复核、裁剪后按角色补充获准的材料，显式执行 run。owner、scope、model 是主控登记的意图，不能代替实际执行参数、文件隔离或模型证据。direct 和 blocked 计划禁止派发。没有登记计划的旧 run 保留兼容行为。
+input 返回该项的必要摘要。主控复核、裁剪后按角色补充获准的材料，显式执行 run。owner、scope、model 是主控登记的意图，不能代替实际执行参数、文件隔离或模型证据。direct 和 blocked 计划禁止派发。内置 run 必须先有计划，已有任务沿用当前计划，改派先更新计划。显式旧脚本和旧 code 命令保留兼容行为。
 
 ## 交接与验收
 
