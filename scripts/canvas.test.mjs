@@ -438,3 +438,12 @@ test('active audit blocks closure even if other work has a native handoff',()=>{
   v.documents[0].closed=true
   assert.equal(v.active.state,'已结项')
 })
+
+test('the analysis summary renders outside the task document loop',()=>{
+  const ui=name=>readFileSync(new URL('../ui/'+name,import.meta.url),'utf8')
+  const Vue=runInNewContext(ui('vendor/vue-3.5.46.js')+';Vue')
+  const [summary]=ui('canvas.html').match(/<article v-if="analysis[\s\S]*?<\/article>/)
+  const render=Vue.compile(summary)
+  const report={choices:{direct:1},closed:1,suggestions:[]}
+  assert.equal(render({analysis:{report,stale:false}},[]).type,'article')
+})

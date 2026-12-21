@@ -173,7 +173,7 @@
   </template>
 </template>
 <template v-if="screen==='analysis'">
-  <article v-if="analysis?.report" class="taskDoc" :id="'doc-'+doc.task">
+  <article v-if="analysis?.report" class="taskDoc">
     <div class="line"><b>本地分析 · 全部已登记任务</b><small class="push">{{analysis.stale?'数据已变化，等待重算':analysis.updated+' UTC'}}</small></div>
     <p>主控直做 {{analysis.report.choices.direct||0}}　委派 {{analysis.report.choices.delegate||0}}　混合 {{analysis.report.choices.hybrid||0}}　受阻 {{analysis.report.choices.blocked||0}}　已结项 {{analysis.report.closed}}</p>
     <template v-if="!analysis.stale">
