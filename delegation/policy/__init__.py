@@ -72,6 +72,12 @@ def add_timeout_options(parser):
     parser.add_argument("--max-timeout", type=int, help="总时限（秒），默认无进展时限的两倍")
 
 
+def default_profile(stage, editing):
+    if stage in ("complex", "rework", "swarm"):
+        return "complex"
+    return "implement" if editing else "review"
+
+
 def apply_timeout(args, parser):
     args.grace = 0
     args.version = None
@@ -80,8 +86,7 @@ def apply_timeout(args, parser):
             parser.error("--timeout 不可与动态超时选项同时使用")
         args.idle_timeout = args.max_timeout = args.timeout
     else:
-        profile = ("complex" if args.stage in ("complex", "rework", "swarm")
-                   else "implement" if getattr(args, "edit", None) else "review")
+        profile = default_profile(args.stage, getattr(args, "edit", None))
         args.timeout_profile = args.timeout_profile or profile
         if args.idle_timeout is None:
             args.version, args.idle_timeout, limit, grace = timeout_policy(args.timeout_profile)
