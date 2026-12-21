@@ -506,3 +506,10 @@ pre.prompt-text,.prompt-part p{white-space:pre-wrap}
 .reliability .alert,.timeoutGroup .alert,.nodeNote.alert{color:var(--warn)}
 .nodeNote.good{color:var(--ok)}
 @media(max-width:650px){.reliability{grid-template-columns:1fr;gap:6px}.analysisPanel .blockTitle{flex-wrap:wrap}}
+
+.projectRow{display:flex;width:100%;align-items:center;gap:12px;padding:12px 10px;background:var(--bg);border-radius:8px;margin-top:6px;text-align:left}
+.projectRow .arrow{color:var(--focus)}
+.projectRow .pending{color:var(--warn)}
+.projectRow:disabled{opacity:1;cursor:default}
+.projectRow b{max-width:40ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.filters .failureSelect{max-width:175px}

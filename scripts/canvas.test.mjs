@@ -503,3 +503,72 @@ test('stale timeout suggestions and null task scores never drive analytics',()=>
   v.analysis.stale=false
   assert.equal(v.timeoutGroups.length,1)
 })
+
+test('project groups follow activity, remember collapse and expand matches without changing flat order',()=>{
+  const a={...row('ra','w',1,'accepted'),task:'a',project:'app',projectTitle:'应用'}
+  const b={...row('rb','w',2,'failed'),task:'b'}
+  const c={...row('rc','w',3,'accepted'),task:'c',project:'app',projectTitle:'应用'}
+  const stored=new Map()
+  const storage={localStorage:{getItem:k=>stored.get(k),setItem:(k,v)=>stored.set(k,v)}}
+  const v=board([a,b,c],undefined,storage)
+  v.center()
+  assert.equal(v.taskGroups.map(g=>g.title).join(),'应用,未归类')
+  assert.equal(v.taskGroups[0].tasks.map(t=>t.task).join(),'c,a')
+  assert.equal(v.taskGroups[1].open,false)
+  v.toggleProject(v.taskGroups[0])
+  const reloaded=board([a,b,c],undefined,storage)
+  reloaded.center()
+  assert.equal(reloaded.taskGroups[0].open,false)
+  v.filter='应用'
+  assert.equal(v.taskGroups.length,1)
+  assert.ok(v.taskGroups[0].open)
+  v.filter=''
+  v.scope='需处理'
+  assert.equal(v.taskGroups[0].title,'未归类')
+  assert.ok(v.taskGroups[0].open)
+  v.scope='全部'
+  v.grouped=false
+  assert.equal(v.taskGroups[0].tasks.map(t=>t.task).join(),'c,b,a')
+})
+
+test('delivery follows current handoffs, not the last event alone',()=>{
+  const r=row('r','x',1,'failed')
+  r.takeover={at:new Date(20).toISOString()}
+  const v=board([r])
+  assert.equal(v.active.state,'已接管')
+  assert.equal(v.focusTasks.length,0)
+  v.rows.push(row('retry','x',3,'failed'))
+  assert.equal(v.active.state,'需处理')
+  const doc={task:'test',mode:'hybrid',plan:{goal:'目标'},decisions:[{at:new Date(1).toISOString()}],
+    runs:[{run:'retry',stale:true}],missing:['new']}
+  v.documents=[doc]
+  assert.equal(v.active.state,'待交接')
+  doc.missing=[]
+  assert.equal(v.active.state,'待结项')
+  doc.closed=true
+  assert.equal(v.active.state,'已结项')
+  v.rows=[]
+  doc.mode='direct'
+  assert.equal(v.summaries[0].title,'目标')
+  assert.equal(v.summaries[0].models.length,0)
+  assert.equal(v.passMetric[1],'—')
+})
+
+test('active audit blocks closure even if other work has a native handoff',()=>{
+  const v=board([row('a','build',1,'submitted','accepted'),row('b','audit',3,'submitted')])
+  v.documents=[{task:'test',runs:[{run:'a'},{run:'b',author:'a'}],missing:[]}]
+  assert.equal(v.active.state,'待复核')
+  v.rows[1].events.push({kind:'accepted',ms:9})
+  assert.equal(v.active.state,'待结项')
+  v.documents[0].closed=true
+  assert.equal(v.active.state,'已结项')
+})
+
+test('the analysis summary renders outside the task document loop',()=>{
+  const ui=name=>readFileSync(new URL('../ui/'+name,import.meta.url),'utf8')
+  const Vue=runInNewContext(ui('vendor/vue-3.5.46.js')+';Vue')
+  const [summary]=ui('canvas.html').match(/<article v-if="analysis[\s\S]*?<\/article>/)
+  const render=Vue.compile(summary)
+  const report={choices:{direct:1},closed:1,suggestions:[]}
+  assert.equal(render({analysis:{report,stale:false}},[]).type,'article')
+})

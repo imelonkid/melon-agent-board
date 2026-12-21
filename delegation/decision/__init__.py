@@ -159,7 +159,10 @@ def view(db, task):
         handoffs.append(dict(report, work=work, at=at, stale=superseded or _stale(plans, v, work)))
     row = db.execute("SELECT report,at FROM task_closures WHERE task=? AND revision=?",
                      (task, version)).fetchone()
-    return dict(task=task, mode=plan["choice"], revision=version, closed=bool(row), plan=plan,
+    covered = {h["work"] for h in handoffs if not h["stale"] and
+               (h["source"] in ("native", "lead") or h["status"] == "accepted")}
+    missing = [work for work in plan["works"] if work not in covered]
+    return dict(missing=missing, task=task, mode=plan["choice"], revision=version, closed=bool(row), plan=plan,
                 decisions=list(plans.values()), runs=runs, handoffs=handoffs,
                 closure=dict(json.loads(row[0]), at=row[1]) if row else None)
 
@@ -223,9 +226,7 @@ def update(db, task, action, data, work=None):
             current_runs = [r for r in doc["runs"] if not r["stale"]]
             if any(r["status"] in ("start", "init", "step", "submitted") for r in current_runs):
                 raise ValueError("仍有运行未结束或等待验收")
-            covered = {h["work"] for h in doc["handoffs"] if not h["stale"] and
-                       (h["source"] in ("native", "lead") or h["status"] == "accepted")}
-            if doc["plan"]["works"].keys() - covered:
+            if doc["missing"]:
                 raise ValueError("仍有分工缺少有效交接或独立验收")
             db.execute("INSERT INTO task_closures(task,revision,report) VALUES(?,?,?)",
                        (task, revision, json.dumps(data)))

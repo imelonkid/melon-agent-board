@@ -119,9 +119,11 @@ class TaskTests(unittest.TestCase):
             board.append(self.db, key, "start")
             board.append(self.db, key, "submitted")
             self.update("handoff", report(run=run), "cli")
+            self.assertEqual(self.doc()["missing"], ["cli"])
             with self.assertRaises(ValueError):
                 self.update("close", report())
             board.review(self.db, run, "accepted")
+            self.assertEqual(self.doc()["missing"], [])
         self.assertEqual([h["stale"] for h in self.doc()["handoffs"]], [False, True, True, False])
         self.update("close", report())
 
