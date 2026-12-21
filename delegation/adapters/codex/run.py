@@ -27,14 +27,14 @@ DISABLED = ("multi_agent", "multi_agent_v2", "shell_tool", "shell_snapshot",
             "skill_search", "skill_mcp_dependency_install")
 
 
-def arguments():
+def request(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--engine", required=True, choices=["codex"])
     parser.add_argument("--model", required=True, action="append")
     parser.add_argument("--stage", required=True, choices=["review"])
     parser.add_argument("--cwd", required=True, type=Path)
     add_timeout_options(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if os.environ.get("MELON_BOARD_CODEX_CHILD"):
         parser.error("Codex 子会话不能再次派发任务")
     if not args.cwd.is_dir():
@@ -44,6 +44,11 @@ def arguments():
     args.model = args.model[0]
     if not MODEL.fullmatch(args.model) or args.model in {"current", "auto"}:
         parser.error("请明确指定 Codex 模型")
+    return args, parser
+
+
+def arguments():
+    args, parser = request()
     try:
         apply_timeout(args, parser)
     except sqlite3.Error:

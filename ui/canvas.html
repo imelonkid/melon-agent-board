@@ -117,23 +117,29 @@
 </template>
 <template v-if="screen==='policy'">
   <div class="line policyNav">
-    <div class="segments"><button v-for="(label,i) in ['当前策略','AI 诊断','变更记录']" :class="{selected:policyTab===i}" @click="policyTab=i">{{label}} <small v-if="i===1&&reviewItems.length">{{reviewItems.length}}</small></button></div>
+    <div class="segments"><button v-for="(label,i) in ['当前策略','AI 诊断','变更记录','超时设置']" :class="{selected:policyTab===i}" @click="policyTab=i">{{label}} <small v-if="i===1&&(reviewItems.length||drafts.length)">{{reviewItems.length+drafts.length}}</small></button></div>
     <small class="push">melon-board · {{strategy.version.slice(0,8)}}</small>
   </div>
+  <article v-show="policyTab===3" v-if="strategy.timeouts">
+    <policy-editor ref="timeoutEditor" :policy="strategy.timeouts" :live="live && !offline" @saved="strategy.timeouts=$event"></policy-editor>
+  </article>
+  <article v-show="policyTab===0" v-if="strategy.models">
+    <model-editor ref="modelEditor" :policy="strategy.models" :live="live && !offline" @saved="strategy.models=$event"></model-editor>
+  </article>
   <template v-if="policyTab===0">
     <p class="waiting" v-if="strategy.missing.length">无法读取 {{strategy.missing.join('、')}}，仅展示可核实的条目。</p>
-    <div class="line blockTitle"><icon name="tree"></icon>分工与模型选择<small class="push">内置策略 · 只读</small></div>
+    <div class="line blockTitle"><icon name="tree"></icon>分工与模型选择<small class="push">生效规则</small></div>
     <article class="routing">
       <div class="routeIntro">
-        <div><small>任务复杂度</small><b>简单 / 复杂</b><p>未识别到按难度分派的固定规则</p></div>
-        <div><small>执行模型</small><b>按阶段配置</b><p>默认审核模型 {{strategy.defaults.review}}</p></div>
-        <div><small>异常与接管</small><b>只读静默 {{strategy.idle.review}} 秒</b><p>停止后核对现场再决定是否接管</p></div>
+        <div><small>任务复杂度</small><b>简单 / 复杂</b><p>主控按能力、风险与交接成本分工</p></div>
+        <div><small>执行模型</small><b>按阶段配置</b><p>审核 {{strategy.models.routes.review}}</p></div>
+        <div><small>异常与接管</small><b>只读静默 {{strategy.timeouts.profiles.review.idle}} 分钟</b><p>停止后核对现场再决定是否接管</p></div>
       </div>
       <div class="ruleStrip"><span v-for="r in strategy.rules"><b>{{r.name}}</b>{{r.summary}}</span></div>
       <details class="sources">
         <summary>查看内置策略 · {{strategy.rules.length}} 条</summary>
         <div v-for="r in strategy.rules"><b>{{r.name}} · {{r.summary}}</b><p>{{r.quote}}</p></div>
-        <p class="note">展示内置默认值。已确认的本机覆盖和实际返回以运行证据为准。</p>
+        <p class="note">计划限定执行端或模型时，冲突将阻止派发。最终选择见执行记录。</p>
       </details>
     </article>
     <div class="line blockTitle"><icon name="layers"></icon>实际分工<small class="push">最近 {{recent.slice(0,5).length}} 项 · 点击查看任务</small></div>
@@ -149,24 +155,71 @@
     <div class="line blockTitle"><icon name="spark"></icon>AI 诊断摘要<button class="push" @click="policyTab=1">查看诊断　›</button></div>
     <article class="rule"><button class="insight" v-for="(item,i) in reviewItems" @click="policyTab=1;finding=i"><span class="mark"></span>{{item.title}}<small class="push">{{item.tasks.length}} 个任务　›</small></button><p v-if="!reviewItems.length">{{reviewStatus}}</p></article>
   </template>
-  <template v-if="policyTab===1">
-    <div class="line blockTitle"><icon name="pulse"></icon>诊断依据<small class="push">全部 {{summaries.length}} 个任务</small></div>
-    <article class="rule evidenceStats">
-      <div v-for="v in evidenceStats"><small>{{v[0]}}</small><strong>{{v[1]}} / {{v[2]}}</strong></div>
-    </article>
-    <div class="line blockTitle"><icon name="spark"></icon>主控建议<small class="push" v-if="strategy.review">{{strategy.review.at}} UTC</small></div>
-    <article class="rule" v-if="!reviewItems.length"><p>{{reviewStatus}}</p><p>请主控根据最新快照复核并用 board.py diagnose 写入建议。</p></article>
-    <article class="rule finding" v-for="(item,i) in reviewItems" :class="{focused:finding===i}">
-      <b>{{item.title}}</b><p>{{item.reason}}</p>
-      <div class="action"><b>建议</b>{{item.action}}</div>
-      <div class="line refs"><small>任务依据</small><button class="box" v-for="t in item.tasks" @click="openTask(t)">{{t}}　›</button></div>
-    </article>
-    <p class="note">主控提交的分析仅供决策。任务或规则变化后需重新评估，不自动修改委派配置。</p>
-  </template>
+  <section v-if="policyTab===1" class="diagnosis" aria-label="AI 诊断">
+    <div class="diagnosis-head">
+      <small>本地分析　·　{{summaries.length}} 个任务　/　{{rows.length}} 轮委派</small>
+      <h2>{{diagnosisTitle}}</h2>
+      <p v-if="analysis?.stale">执行记录已更新，重新分析后才能使用策略草稿。</p>
+      <p v-else-if="drafts.length">展开查看调整依据和影响范围。确认后才会生成新的策略版本。</p>
+      <p v-else-if="reviewItems.length">主控已提交复核意见，可展开查看依据和关联任务。</p>
+      <p v-else-if="!rows.length">完成首次委派并记录验收结果后，可在这里查看分析。</p>
+      <p v-else-if="!analysis?.report">尚未生成本地分析。请先运行 <code>board.py analyze --refresh</code>。</p>
+      <p v-else>已评分 {{summaries.filter(gradedTask).length}} 个任务，{{stageCount}} 轮记录了执行阶段。{{analysis.report.suggestions.length?'已有模型对照，暂无适用于当前配置的调整。':'暂无符合条件的模型对照或时限调整。'}}</p>
+      <p role="status" v-if="draftMessage">{{draftMessage}}</p>
+    </div>
+    <details v-for="d in drafts" :key="JSON.stringify(d)" class="diagnosis-row recommendation">
+      <summary><span>{{draftLabel(d)}}</span><small>{{d.stage?'模型调整':'时限调整'}}</small></summary>
+      <div class="diagnosis-body">
+        <p>{{d.reason}}</p>
+        <p v-if="d.stage">依据来自 {{d.category}} · {{d.role}} / {{d.capability}}。保存后将影响该阶段的全部默认委派。</p>
+        <p v-else>共享档位影响 {{d.stages.join('、')}}，以及显式指定此档位的其他阶段。</p>
+        <button v-if="live" class="solid" :disabled="applying||offline" @click="applyDraft(d)">确认并保存新版本</button>
+        <small v-else>离线快照仅供查看</small>
+      </div>
+    </details>
+    <details v-for="(item,i) in reviewItems" :key="strategy.review.at+i" :open="finding===i" class="diagnosis-row recommendation">
+      <summary><span>{{item.title}}</span><small>主控建议</small></summary>
+      <div class="diagnosis-body">
+        <b>{{item.action}}</b><p>{{item.reason}}</p>
+        <div class="line refs"><small>任务依据</small><button class="box" v-for="t in item.tasks" @click="openTask(t)">{{t}}　›</button></div>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>诊断依据</span><small>{{stageCount}} / {{rows.length}} 轮有阶段记录</small></summary>
+      <div class="diagnosis-body">
+        <dl class="diagnosis-stats">
+          <div v-for="v in evidenceStats"><dt>{{v[0]}}</dt><dd>{{v[1]}} / {{v[2]}}</dd></div>
+        </dl>
+        <p>模型比较要求任务类型、阶段、角色和能力一致，每个候选至少有 {{strategy.threshold}} 个独立任务。缺少执行阶段的轮次只计入统计。</p>
+        <p>同一时限配置至少有 3 个任务，其中至少 2 个超时且占比达到 30%，才考虑调整。人工加时和停止不参与建议。</p>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>诊断记录</span><small>{{diagnosisHistory.length}} 次</small></summary>
+      <div class="diagnosis-body">
+        <p v-if="!diagnosisHistory.length">还没有诊断记录。</p>
+        <details v-for="h in diagnosisHistory" class="diagnosis-entry">
+          <summary><span>{{h.source}}　{{h.at}} UTC</span><small>{{h.stale?'历史记录，仅供查看':'当前证据'}}</small></summary>
+          <p v-if="h.reason">{{h.reason}}</p>
+          <div v-for="v in h.items"><b>{{v.title}}</b><p>{{v.reason}}</p><p>{{v.action}}</p></div>
+          <p v-for="v in h.changes">{{draftLabel(v)}}</p>
+        </details>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>如何更新诊断</span><small>本地分析与可选模型复核</small></summary>
+      <div class="diagnosis-body">
+        <p>使用当前看板对应的数据库。自定义库请在子命令前加 <code>--db 路径</code>。</p>
+        <p>本地重算　<code>python3 board.py analyze --refresh</code>，不调用模型。</p>
+        <p>主控复核　<code>python3 board.py diagnose</code>，按最新证据提交建议。</p>
+        <p>模型复核　<code>python3 board.py diagnose --model qwen3.8-flash</code>，仅在授权后使用千问订阅，发送匿名对照统计。</p>
+      </div>
+    </details>
+  </section>
   <template v-if="policyTab===2">
-    <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由内置策略内容生成。</p>
+    <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由生效的模型、时限和内置规则生成。</p>
       <div class="revision" v-for="v in strategy.history"><time>{{v.at}} UTC</time><b>{{v.version.slice(0,8)}}</b>
-        <span>{{v.initial?'首次读取':[v.added.length?'新识别 '+v.added.join('、'):'',v.removed.length?'不再识别 '+v.removed.join('、'):''].filter(Boolean).join(' · ')||'来源文件变化，识别的条目名称未变'}}</span>
+        <span>{{v.initial?'首次读取':[v.added.length?'新识别 '+v.added.join('、'):'',v.removed.length?'不再识别 '+v.removed.join('、'):''].filter(Boolean).join(' · ')||'策略内容或版本变更'}}</span>
       </div>
       <p v-if="!strategy.history.length">暂无可核实的规则版本。</p>
     </article>
@@ -187,15 +240,15 @@
       <span class="line"><brand :engine="r.name"></brand><b>{{r.name}}</b></span>
       <small v-if="!r.count">本期无委派记录</small>
       <div v-else class="line">
-        <b>交付 {{r.delivered}} / {{r.count}}</b>
-        <span :class="{alert:r.failed}">运行故障 {{r.failed}}</span><span>其中超时 {{r.timeouts}}</span>
-        <span>状态未知 {{r.unknown}}</span><span>待复核 {{r.pending}}</span><span>未结束 {{r.active}}</span><span>主控接管 {{r.takeovers}}</span>
+        <b>可评分交付 {{r.delivered}} / {{r.count}} · {{pctInt(r.delivered,r.count)}}</b>
+        <span :class="{alert:r.failed}">运行故障 {{r.failed}} · {{pctInt(r.failed,r.count)}}</span><span>超时 {{r.timeouts}} · {{pctInt(r.timeouts,r.count)}}</span>
+        <span>状态未知 {{r.unknown}}</span><span>待复核 {{r.pending}}</span><span>未结束 {{r.active}}</span><span>主控接管 {{r.takeovers}} · {{pctInt(r.takeovers,r.count)}}</span>
         <small v-if="r.causes.size" class="line causeCounts">
           <span v-for="[label,count] in r.causes" :key="label">{{label}} × {{count}}</span>
         </small>
       </div>
     </div>
-    <p class="note">交付仅统计已完成复核的提交。执行失败、审核受阻、写回受阻及主控接管的轮次不计入质量分。</p>
+    <p class="note">交付仅统计已完成复核的提交。执行失败、审核受阻及写回受阻不计质量分。接管前有独立审核证据的拒绝保留评分。</p>
   </article>
   <article class="analysisPanel">
     <div class="line blockTitle"><icon name="clock"></icon>超时分析<small class="push">全部任务 · 按相同策略分组</small></div>
@@ -208,6 +261,8 @@
       <p><span v-if="!g.fixed">无进展 {{g.idleSeconds}} 秒 · </span>总时限 {{g.limitSeconds}} 秒
         <b v-if="g.suggestion" class="alert">建议将{{g.suggestion.field==='idle'?'无进展期限':'总时限'}}从 {{g.suggestion.from}} 调整到 {{g.suggestion.to}} 秒</b>
         <small v-else>{{g.fixed?'固定时限不参与动态调整':'保持当前设置'}}</small></p>
+      <p v-if="g.impact">上版 v{{g.impact.previous}} 超时 {{g.impact.timeouts}} / {{g.impact.samples}} 项 ·
+        {{g.impact.delta==null?'样本不足，暂不比较':('超时率变化 '+(g.impact.delta>0?'+':'')+g.impact.delta+' 个百分点')}} · 仅供观察</p>
       <div class="line" v-if="g.tasks.length"><small>超时任务</small>
         <button v-for="t in g.tasks" :title="t" @click="openTask(t)">{{t}} ›</button></div>
     </section>
@@ -246,13 +301,13 @@
   <div class="line blockTitle"><icon name="layers"></icon>按任务类型排名<small class="push">全部已评分任务 · 每组至少 {{strategy.threshold}} 项</small></div>
   <article v-for="group in policies" class="rule">
     <div class="line"><b>{{group.name}}</b><small>已评分 {{group.total}} 次</small><span class="tag push" :class="group.winner?'good':'waiting'">{{group.winner?'有可用建议':'保持主控选择'}}</span></div>
-    <p>{{group.winner?'当前建议 '+group.winner.stage+' · '+group.winner.agent+' · '+group.winner.model+'，同阶段候选平均分较高。':'等待有效的同类对照报告，暂不建议更换模型。'}}</p>
+    <p>{{group.winner?'当前建议 '+group.winner.stage+' · '+group.winner.agent+' · '+group.winner.model+'，同阶段同能力候选平均分较高。':'等待有效的同类对照报告，暂不建议更换模型。'}}</p>
     <div class="hscroll" v-if="group.options.length">
       <div class="policyGrid head"><span>执行者与模型</span><span>独立任务</span><span>平均分</span><span>采样进度</span><span>建议</span></div>
       <button v-for="r in group.options" class="policyGrid" @click="evidence(r)">
         <span :title="r.agent+' · '+r.model">{{r.stage||'阶段未知'}} · {{r.agent}} · {{r.model}}</span><b>{{r.samples}}</b><b>{{r.score}}</b>
         <span class="progress"><span :style="{width:Math.min(100,100*r.samples/strategy.threshold)+'%'}"></span></span>
-        <span>{{!r.eligible?'积累样本':group.winner===r?'优先':'备选'}}　›</span>
+        <span>{{!r.eligible?'积累样本':group.winner===r?'建议复核':'仅统计'}}　›</span>
       </button>
     </div>
     <button class="box" @click="center('已评分');category=group.name">查看同类任务　›</button>
@@ -314,7 +369,12 @@
 <p>{{report?.strategy||'本次策略尚未登记'}}</p><h3>主控评价 · Codex</h3><p>{{report?.reason||'等待验收与结项'}}</p></article>
 <article><div class="line"><b>评分明细</b><small class="push">返工 {{report?.rework_runs.length??'—'}} 次</small></div>
 <div class="dimension" v-for="v in gradedTask(active)?dimensions:[]"><span>{{v[1]}} <small>{{v[2]}}%</small></span><div><div :style="{width:(report?.parts[v[0]]??0)+'%'}"></div></div><b>{{report?.parts[v[0]]??'—'}}</b></div>
-<small>缺失项不参与加权 · 仅对交付结果评分</small></article>
+<small>缺失项不参与加权 · 仅对交付结果评分</small>
+<details class="sources" v-if="report?.projectionVersion">
+<summary>原始评分 {{report.originalScore??'—'}} · 当前评分 {{report.score??'—'}} · {{Object.keys(report.scores).length}} / {{runs.length}} 轮</summary>
+<p>原始版本 {{report.version??'未知'}} · 当前算法 v{{report.projectionVersion}}</p>
+<p v-for="(why,id) in report.excluded">{{id.slice(0,8)}} · {{why}}</p>
+</details></article>
 </div>
 <article class="usage"><div class="line"><b>Agent 用量与模型评分</b><small class="push">单位 · token（悬浮看精确值）</small></div>
 <div class="breakdown usageSummary">
@@ -396,12 +456,20 @@
     <h2 :title="chosen?runs[chosen-1].work:task">{{node.name}}</h2>
     <template v-if="chosen&&current">
       <div class="rounds"><button v-for="r in siblings" :key="r.run" :class="{on:r.run===current.run}" @click="pickRun(r)">R{{ordinal(r)}}</button></div>
-      <run-prompt v-if="live" :key="current.run" :run="current.run"></run-prompt>
+      <run-prompt v-if="live" :key="current.run" :run="current.run" :brief="currentBrief"
+        :restricted="current.engine==='Codex'||!!current.audit||!!current.reviews"></run-prompt>
       <small v-else class="source">离线快照不含委派提示词</small>
       <div class="details">
         <p v-if="node.original||node.retry">关联轮次 <button class="jumpRun" @click="pickRun(node.original||node.retry)">{{node.relation}} ›</button></p>
         <div v-if="current.takeover" class="run-reason"><b>主控已接管</b><div>{{current.takeover.reason}}</div></div>
-        <p v-if="current.route?.requested">请求模型 <b class="model-name">{{current.route.requested}}</b></p>
+        <template v-if="current.resolution">
+          <p v-if="current.resolution.plannedOwner">计划 <b>{{current.resolution.plannedOwner}} {{current.resolution.plannedModel}}</b></p>
+          <p>选择依据 <b>{{current.resolution.reason}} {{current.resolution.version!=null?'· v'+current.resolution.version:''}}</b></p>
+          <p>请求 <b class="model-name">{{current.resolution.engine}} / {{current.resolution.model||'默认'}}</b></p>
+          <p v-if="current.resolution.observed">通道回报 <b class="model-name">{{current.resolution.observed}}</b></p>
+          <small class="source">服务端实际路由未确认</small>
+        </template>
+        <p v-else-if="current.route?.requested">请求模型 <b class="model-name">{{current.route.requested}}</b></p>
         <p>已报告模型 <b class="model-name">{{model(current)}}</b></p>
         <small v-if="current.events.some(e=>e.selected_model)" class="source">来源为 执行端 CLI 选择，服务端实际路由未确认。</small>
         <p>执行结果<b>{{result(current)}}</b></p><p>主控验收<b>{{verdict(current)}}</b></p>
@@ -410,6 +478,16 @@
           <p v-if="!fixed(node.limit)">无进展 / 总时限<b>{{duration(node.limit.idle_seconds*1000)}} / {{duration(node.limit.max_seconds*1000)}}</b></p>
           <p v-if="node.limit.grace_used||node.limit.extra_seconds">延时记录<b>{{node.limit.grace_used?'已宽限 ':''}}{{node.limit.extra_seconds?'追加 '+node.limit.extra_seconds+' 秒':''}}</b></p>
         </template>
+        <div v-if="canControl">
+          <p>距当前时限约<b>{{duration(Math.max(0,node.limit.deadline_seconds*1000-elapsed(current)))}}</b></p>
+          <div class="segments">
+            <template v-if="!fixed(node.limit)">
+              <button v-for="m in [5,10]" :disabled="node.limit.max_seconds+m*60>86400||awaitingControl" @click="changeTime(m)">+{{m}} 分钟</button>
+            </template>
+            <button @click="changeTime(0)">停止委派</button>
+          </div>
+        </div>
+        <small v-if="controlNote" role="status">{{controlNote}}</small>
         <div class="run-reason" v-if="failureOf(current)||current.events.at(-1).reason || ['failed','rejected'].includes(current.events.at(-1).kind)">
           <b>{{current.events.at(-1).kind==='failed'?'未完成原因':current.events.at(-1).kind==='rejected'?'验收未通过原因':'验收说明'}}</b>
           <div v-if="failureOf(current)">{{failureOf(current).label}}</div>

@@ -7,6 +7,7 @@ import threading
 from contextlib import closing
 
 from delegation.core import ControlError
+from policy_store import DEFAULT_PROFILES
 
 
 STAGE_MODELS = {
@@ -26,7 +27,7 @@ READ_ONLY_STAGES = frozenset({"design", "architecture", "escalate", "review"})
 EDIT_REQUIRED_STAGES = frozenset({"implement", "complex", "rework", "swarm"})
 
 
-IDLE_SECONDS = {"review": 300, "implement": 600, "complex": 900, "assets": 1200}
+IDLE_SECONDS = {k: profile["idle"]*60 for k, profile in DEFAULT_PROFILES.items()}
 
 
 def policy_path():
@@ -60,8 +61,8 @@ def timeout_policy(profile):
         if row:
             values = json.loads(row[1])[profile]
             return row[0], values["idle"]*60, values["limit"]*60, values["grace"]*60
-    idle = IDLE_SECONDS[profile]
-    return 0, idle, idle*2, {"review":120, "implement":180, "complex":300, "assets":300}[profile]
+    values = DEFAULT_PROFILES[profile]
+    return 0, values["idle"]*60, values["limit"]*60, values["grace"]*60
 
 
 def add_timeout_options(parser):
@@ -69,6 +70,12 @@ def add_timeout_options(parser):
     parser.add_argument("--timeout-profile", choices=IDLE_SECONDS, help="独立于模型的超时档位")
     parser.add_argument("--idle-timeout", type=int, help="无进展时限（秒）")
     parser.add_argument("--max-timeout", type=int, help="总时限（秒），默认无进展时限的两倍")
+
+
+def default_profile(stage, editing):
+    if stage in ("complex", "rework", "swarm"):
+        return "complex"
+    return "implement" if editing else "review"
 
 
 def apply_timeout(args, parser):
@@ -79,8 +86,7 @@ def apply_timeout(args, parser):
             parser.error("--timeout 不可与动态超时选项同时使用")
         args.idle_timeout = args.max_timeout = args.timeout
     else:
-        profile = ("complex" if args.stage in ("complex", "rework", "swarm")
-                   else "implement" if getattr(args, "edit", None) else "review")
+        profile = default_profile(args.stage, getattr(args, "edit", None))
         args.timeout_profile = args.timeout_profile or profile
         if args.idle_timeout is None:
             args.version, args.idle_timeout, limit, grace = timeout_policy(args.timeout_profile)
@@ -92,22 +98,26 @@ def apply_timeout(args, parser):
         parser.error("时限须为正整数，且无进展时限不得超过总时限或系统等待上限")
 
 
-def resolve(args, parser, adapters):
+def resolve(args, parser, adapters, *, model_path=None):
     if args.conversation is not None and (not args.conversation.strip() or args.conversation.startswith("-")):
         parser.error("请提供上次记录的会话 ID")
     if args.stage in READ_ONLY_STAGES and args.edit:
         parser.error(f"阶段 {args.stage} 为只读阶段，禁止使用 --edit")
     if args.stage in EDIT_REQUIRED_STAGES and not args.edit:
         parser.error(f"阶段 {args.stage} 必须通过 --edit 显式指定允许编辑的相对路径")
-    route = None
-    if args.model is None and not (args.engine or args.conversation) and args.stage and args.stage != "swarm":
-        path = policy_path().with_suffix(".routes.db")
-        if path.exists():
-            with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
-                row = db.execute("SELECT routes FROM model_versions ORDER BY version DESC LIMIT 1").fetchone()
-            if row:
-                route = json.loads(row[0]).get(args.stage)
+    use_route = args.model is None and not (args.engine or args.conversation) and args.stage and args.stage != "swarm"
+    path = model_path or policy_path().with_suffix(".routes.db")
+    args.route_version, overrides = 0, {}
+    if (model_path or use_route) and path.exists():
+        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT version,routes FROM model_versions ORDER BY version DESC LIMIT 1").fetchone()
+        if row:
+            args.route_version, overrides = row[0], json.loads(row[1])
+    args.route_reason = ("显式模型" if args.model else "续接原会话" if args.conversation else
+                         "显式执行端" if args.engine else "内置默认")
+    route = overrides.get(args.stage) if use_route else None
     if route:
+        args.route_reason = "阶段配置"
         args.engine, _, args.model = route.partition("/")
         if args.engine not in adapters or not args.model:
             parser.error("已保存的路由不适用于当前执行端")

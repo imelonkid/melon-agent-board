@@ -10,7 +10,7 @@ from delegation.core import MAX_EXTENDED_SECONDS
 from delegation.policy import PATCH_MODELS, STAGE_MODELS
 from scoring import MIN_TASKS, delivered, rankings
 
-REPORT_VERSION = 3
+REPORT_VERSION = 4
 KNOWN_STAGES = STAGE_MODELS.keys() | PATCH_MODELS.keys()
 
 # All changes to business inputs invalidate the previous report, including a
@@ -25,7 +25,8 @@ INSERT OR IGNORE INTO analysis_state(id, revision) VALUES(1, 0);
 CREATE TRIGGER IF NOT EXISTS invalidate_{table}_{action} AFTER {action} ON {table}
 BEGIN UPDATE analysis_state SET revision=revision+1 WHERE id=1; END;
 """ for table in ("events", "assessments", "task_decisions", "task_closures", "takeovers",
-                     "run_engines", "run_routes", "event_diagnostics", "event_timeouts", "model_choices")
+                     "run_engines", "run_resolutions", "run_routes", "event_diagnostics", "event_timeouts", "model_choices",
+                     "code_reviews", "task_run_links")
     for action in ("INSERT", "UPDATE", "DELETE"))
 
 
@@ -53,7 +54,7 @@ def _timeout_groups(runs):
         n_idle = sum("idle" in reasons for reasons in samples.values())
         n_limit = sum("limit" in reasons for reasons in samples.values())
         suggestion = None
-        if (not fixed and stage in KNOWN_STAGES and len(samples) >= MIN_TASKS and len(tasks) >= 2
+        if (not fixed and profile and version is not None and stage in KNOWN_STAGES and len(samples) >= MIN_TASKS and len(tasks) >= 2
                 and len(tasks) * 10 >= len(samples) * 3):
             if n_idle > n_limit:
                 field, current, proposal = "idle", idle, min(idle + 120, limit - grace)
@@ -62,8 +63,24 @@ def _timeout_groups(runs):
             if proposal > current:
                 suggestion = {"field": field, "from": current, "to": proposal}
         observations.append(dict(agent=agent, stage=stage, profile=profile, version=version, fixed=fixed,
-                                 idleSeconds=idle, limitSeconds=limit, samples=len(samples), tasks=tasks,
+                                 idleSeconds=idle, limitSeconds=limit, graceSeconds=grace, samples=len(samples), tasks=tasks,
                                  timeouts=len(tasks), idle=n_idle, limit=n_limit, suggestion=suggestion))
+    # Multiple settings for one version usually mean explicit CLI overrides.
+    # Avoid pairing arbitrary settings across adjacent versions.
+    series = defaultdict(list)
+    for row in observations:
+        if not row["fixed"] and row["profile"] and row["version"] is not None and row["stage"] in KNOWN_STAGES:
+            series[row["agent"], row["stage"], row["profile"], row["version"]].append(row)
+    for (agent, stage, profile, version), current in series.items():
+        previous = series.get((agent, stage, profile, version-1))
+        if len(current) == 1 and previous and len(previous) == 1:
+            before, after = previous[0], current[0]
+            delta = None
+            if min(before["samples"], after["samples"]) >= MIN_TASKS:
+                delta = round(100 * (after["timeouts"]/after["samples"] -
+                                     before["timeouts"]/before["samples"]), 1)
+            after["impact"] = dict(previous=before["version"], samples=before["samples"],
+                                   timeouts=before["timeouts"], delta=delta)
     return observations
 
 
@@ -88,11 +105,13 @@ def metrics(runs, tasks):
     groups = defaultdict(list)
     grades = rankings(runs)
     for grade in grades:
-        if grade["eligible"] and grade["stage"] in KNOWN_STAGES:
-            groups[grade["category"],grade["stage"]].append(grade)
+        if (grade["eligible"] and grade["stage"] in KNOWN_STAGES
+                and grade["capability"] and grade["route"]):
+            groups[grade["category"], grade["stage"], grade["role"], grade["capability"]].append(grade)
     suggestions = []
-    for (category, stage), peers in groups.items():
-        if len(peers) >= 2 and peers[0]["score"] > peers[1]["score"]:
+    for (category, stage, _, _), peers in groups.items():
+        if (len(peers) >= 2 and peers[0]["score"] > peers[1]["score"]
+                and peers[0]["route"] != peers[1]["route"]):
             suggestions.append(dict(category=category, stage=stage, candidate=peers[0], comparison=peers[1]))
     return dict(choices=choices, closed=sum(t["closed"] for t in tasks),
                 engines={a: dict(c, failures=failures[a]) for a, c in engines.items()},

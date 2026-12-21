@@ -1,7 +1,9 @@
 """Bundled policy metadata and evidence-bound lead reviews."""
 import hashlib
 import json
-from delegation.policy import IDLE_SECONDS, STAGE_MODELS, PATCH_MODELS, READ_ONLY_STAGES
+from delegation.policy import STAGE_MODELS, PATCH_MODELS, READ_ONLY_STAGES
+from policy_store import load_policy
+import routing
 
 from scoring import MIN_TASKS
 
@@ -18,14 +20,20 @@ def digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def policy_snapshot():
+def policy_snapshot(path=None):
     rules = [
         dict(name="只读阶段", summary="禁止编辑", quote=" · ".join(sorted(READ_ONLY_STAGES))),
         dict(name="受控编码", summary="独立审核与本机测试", quote=" · ".join(sorted(PATCH_MODELS))),
         dict(name="Codex", summary="独立只读子会话", quote="显式指定模型，只发送获准的文本"),
     ]
-    settings = dict(defaults={**STAGE_MODELS, **PATCH_MODELS}, idle=IDLE_SECONDS, rules=rules)
-    return dict(**settings, version=digest(settings), threshold=MIN_TASKS, missing=[])
+    models = routing.routes(path.with_suffix(".routes.db") if path else None)
+    timeouts = load_policy(path)
+    defaults = {**models["routes"], "swarm": "agy/"+STAGE_MODELS["swarm"]}
+    idle = {k: p["idle"]*60 for k,p in timeouts["profiles"].items()}
+    # Discovery timestamps and unrelated catalog changes must not invalidate evidence.
+    version = digest([defaults, models["version"], timeouts["profiles"], timeouts["version"], rules])
+    return dict(defaults=defaults, idle=idle, rules=rules, models=models, timeouts=timeouts,
+                version=version, threshold=MIN_TASKS, missing=[])
 
 
 def evidence_key(version, runs):

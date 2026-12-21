@@ -2,16 +2,21 @@
 from collections import defaultdict
 from datetime import datetime
 from statistics import mean
+import re
+
+from routing import ENGINES
 
 WEIGHTS = {"quality": 50, "speed": 20, "rework": 15, "economy": 15}
 MIN_TASKS = 3
+SCORE_VERSION = 3
 
 
 def delivered(run):
     """A terminal verdict alone cannot establish a delivery."""
     events = run["events"]
     return (events[-1]["kind"] in ("accepted", "rejected")
-            and "takeover" not in run
+            and ("takeover" not in run or (events[-1]["kind"] == "rejected"
+                                            and run.get("audit", {}).get("verified", False)))
             and any(e["kind"] == "submitted" for e in events)
             and not any(e["kind"] in ("unknown", "failed") or e.get("failure")
                         or e.get("timeout", {}).get("reason") for e in events))
@@ -50,7 +55,16 @@ def filter_reports(runs):
             continue
         scores, repeat = _delivery_scores(groups[r["task"]], report["scores"], report["rework_runs"])
         parts = dict(report["parts"], rework=max(0, 100 - 25 * len(repeat)))
-        r["assessment"] = dict(report, scores=scores, rework_runs=repeat, parts=parts,
+        excluded = {}
+        for row in groups[r["task"]]:
+            if row["run"] not in scores:
+                end = row["events"][-1]
+                excluded[row["run"]] = (end.get("failure", {}).get("label") or
+                    ("已接管，缺少独立审核依据" if "takeover" in row else
+                     "缺少交付评分" if delivered(row) else "无可评分交付"))
+        r["assessment"] = dict(report, originalScore=report.get("originalScore", report["score"]),
+                               projectionVersion=SCORE_VERSION, excluded=excluded,
+                               scores=scores, rework_runs=repeat, parts=parts,
                                score=_total(parts, scores))
     return runs
 
@@ -104,8 +118,25 @@ def assess(runs, report):
     times = [datetime.fromisoformat(e["at"].replace("Z", "+00:00")) for r in runs for e in r["events"]]
     return dict(category=report["category"], strategy=report["strategy"], reason=report["reason"],
                 lead_tokens=lead, baseline_tokens=base, saved=saved, scores=scores, score=score,
-                parts=parts, coverage=weight, rework_runs=repeat, version=2,
+                parts=parts, coverage=weight, rework_runs=repeat, version=SCORE_VERSION,
                 seconds=round((max(times) - min(times)).total_seconds(), 2))
+
+
+AGENT_IDS = {label: key for key, label in ENGINES.items()}
+
+
+def identity(run, agent, model):
+    """Never synthesize an ID from a display name or requested route."""
+    intent = run.get("resolution", {})
+    role = ("author" if "audit" in run else "reviewer" if "reviews" in run
+            else intent.get("role") or run.get("role") or "executor")
+    # These adapters enforce text-only access, including on older recordings.
+    capability = intent.get("capability") or ("text" if agent in ("Codex", "Claude Code") else None)
+    observed = intent.get("observed") or model
+    route = None
+    if agent in AGENT_IDS and observed not in ("auto", "current") and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", observed):
+        route = AGENT_IDS[agent] + "/" + observed
+    return role, capability, route
 
 
 def rankings(runs):
@@ -120,11 +151,15 @@ def rankings(runs):
         if len(models) != 1:
             continue
         stage = r.get("route", {}).get("stage")
-        key = (report["category"], stage, r.get("engine", "Antigravity"), models.pop())
+        agent, model = r.get("engine", "Antigravity"), models.pop()
+        # Keep old descriptive aggregates intact. No unknown-stage row drives a recommendation.
+        context = identity(r, agent, model) if stage else (None, None, None)
+        key = (report["category"], stage, agent, model, *context)
         buckets[key][r["task"]].append(report["scores"][r["run"]])
     result = []
-    for (category, stage, agent, model), tasks in buckets.items():
+    for (category, stage, agent, model, role, capability, route), tasks in buckets.items():
         score = round(mean(mean(values) for values in tasks.values()), 1)
         result.append(dict(category=category, stage=stage, agent=agent, model=model, score=score,
+                           role=role, capability=capability, route=route,
                            samples=len(tasks), eligible=len(tasks) >= MIN_TASKS))
     return sorted(result, key=lambda x: (x["category"], x["stage"] or "", not x["eligible"], -x["score"], x["model"]))
