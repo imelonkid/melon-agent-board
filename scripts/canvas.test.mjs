@@ -206,7 +206,7 @@ test('readable prompts separate the delegation header without altering free-form
 
 test('small graphs use the four-node scale and remain centred',()=>{
   const fit=(count,w=904,h=560)=>{
-    const view=board(Array.from({length:count-1},(_,i)=>row(String(i),'开发',i+1,'init')))
+    const view=board(Array.from({length:count-1},(_,i)=>row(String(i),'开发'+i,i+1,'init')))
     Object.assign(view,{w,h})
     view.fit()
     const [x,y,width,height]=view.bounds
@@ -250,7 +250,14 @@ test('refresh restores the chosen theme and page, keeping tabs independent',()=>
     v.policyTab=2
     v.watch.pageState(v.pageState)
     assert.equal(reload().screen,screen)
-    if(screen==='policy')assert.equal(reload().policyTab,2)
+    if(screen==='policy'){
+      assert.equal(reload().policyTab,2)
+      for(const id of [0,3,1,2]){
+        v.policyTab=id
+        v.watch.pageState(v.pageState)
+        assert.equal(reload().policyTab,id)
+      }
+    }
   }
   v.openTask('test')
   v.tab(true)
@@ -281,4 +288,147 @@ test('invalid or unavailable browser storage does not break navigation',()=>{
   v.go('policy')
   v.watch.pageState(v.pageState)
   assert.equal(v.screen,'policy')
+})
+
+test('project groups follow activity, remember collapse and expand matches without changing flat order',()=>{
+  const a={...row('ra','w',1,'accepted'),task:'a',project:'app',projectTitle:'应用'}
+  const b={...row('rb','w',2,'failed'),task:'b'}
+  const c={...row('rc','w',3,'accepted'),task:'c',project:'app',projectTitle:'应用'}
+  const stored=new Map()
+  const storage={localStorage:{getItem:k=>stored.get(k),setItem:(k,v)=>stored.set(k,v)}}
+  const v=board([a,b,c],undefined,storage)
+  v.center()
+  assert.equal(v.taskGroups.map(g=>g.title).join(),'应用,未归类')
+  assert.equal(v.taskGroups[0].tasks.map(t=>t.task).join(),'c,a')
+  assert.equal(v.taskGroups[1].open,false)
+  v.toggleProject(v.taskGroups[0])
+  const reloaded=board([a,b,c],undefined,storage)
+  reloaded.center()
+  assert.equal(reloaded.taskGroups[0].open,false)
+  v.filter='应用'
+  assert.equal(v.taskGroups.length,1)
+  assert.ok(v.taskGroups[0].open)
+  v.filter=''
+  v.scope='需处理'
+  assert.equal(v.taskGroups[0].title,'未归类')
+  assert.ok(v.taskGroups[0].open)
+  v.scope='全部'
+  v.grouped=false
+  assert.equal(v.taskGroups[0].tasks.map(t=>t.task).join(),'c,b,a')
+})
+
+test('takeover completes delivery only, without rewriting failed attempts or later retries',()=>{
+  const failed={...row('a','设计',1,'failed'),takeover:{reason:'已接管'}}
+  const v=board([failed])
+  assert.equal(v.active.state,'主控接管完成')
+  assert.equal(v.focusTasks.length,0)
+  assert.equal(v.nodes[1].state,'failed')
+  assert.equal(v.inScope(v.active,'已验收'),false)
+  const retried=board([failed,row('b','设计',3,'init')])
+  assert.equal(retried.active.state,'执行中')
+  assert.equal(retried.active.rounds,2)
+})
+
+test('parallel first attempts split around the controller only on wide canvases',()=>{
+  const v=board(Array.from({length:5},(_,i)=>row(String(i),'work'+i,i+1)))
+  Object.assign(v,{w:1200,h:700})
+  const children=v.nodes.slice(1)
+  assert.equal(new Set(children.map(n=>n.x)).size,2)
+  assert.ok(children.every(n=>Math.abs(n.x-v.nodes[0].x)>268))
+  assert.ok(v.bounds[3]<800)
+  assert.equal(v.edges.length,5)
+  v.edges.forEach((edge,i)=>assert.ok(edge.path.includes(children[i].y===v.nodes[0].y?'H':'C')))
+  v.w=460
+  assert.equal(new Set(v.nodes.slice(1).map(n=>n.x)).size,1)
+})
+
+test('interleaved retries keep their lanes, curved paths and replay positions',()=>{
+  const v=board([row('a','美术',1,'failed'),row('b','玩法',2,'failed'),
+    row('c','玩法',4,'failed'),row('d','美术',6,'submitted'),row('e','玩法',8,'init')])
+  const [root,a,b,c,d,e]=v.nodes
+  assert.equal(a.x,b.x)
+  assert.equal(c.x,d.x)
+  assert.ok(root.x+268<a.x && a.x+268<c.x && c.x+268<e.x)
+  assert.equal(a.y,d.y)
+  assert.equal(b.y,c.y)
+  assert.equal(c.y,e.y)
+  assert.ok(v.edges.slice(0,2).every(edge=>edge.path.includes(' C')))
+  assert.ok(v.edges.slice(2).every(edge=>edge.path.endsWith(' H'+edge.end.x)))
+  const paths=v.edges.map(edge=>edge.path).join()
+  assert.equal(v.edges[3].flow,'in')
+  assert.equal(v.edges[4].flow,'out')
+  assert.equal(v.edges.map(e=>e.flow).join(),'in,out,out,in,out')
+  v.hovered=5
+  assert.equal(v.edges.map(e=>e.color==='var(--ink)').join(),'false,true,true,false,true')
+  v.seek(2)
+  assert.equal(v.edges.map(edge=>edge.path).join(),paths)
+  v.offsets={3:{x:550,y:120}}
+  assert.ok(v.edges[4].path.startsWith('M818 199 '))
+  v.layout()
+  assert.equal(v.edges.map(edge=>edge.path).join(),paths)
+})
+
+test('node timeouts follow replay and never leak across attempts',()=>{
+  const r=row('a','模型',1,'init','step','failed')
+  r.events[1].timeout={idle_seconds:300,max_seconds:600,deadline_seconds:300}
+  r.events[2].timeout={...r.events[1].timeout,deadline_seconds:410}
+  const v=board([r,row('b','模型',6,'failed')])
+  assert.equal(v.timeoutPolicy.deadline_seconds,410)
+  v.seek(2)
+  assert.equal(v.timeoutPolicy.deadline_seconds,300)
+  v.seek(1)
+  assert.equal(v.timeoutPolicy,undefined)
+  v.latest()
+  v.pick(2)
+  assert.equal(v.timeoutPolicy,undefined)
+})
+
+test('silent live delegates keep time without moving the replay cursor',()=>{
+  const view=board([row('a','design',100,'init')])
+  const run=view.rows[0]
+  run.events[1].timeout={controllable:true}
+  view.live=true
+  view.now=9100
+  assert.equal(view.elapsed(run),9000)
+  view.cursor=101
+  assert.equal(view.elapsed(run),1)
+})
+
+test('late diagnosis cannot restore an obsolete strategy or apply over a draft',async()=>{
+  let release
+  const requests=[]
+  const v=board([],undefined,{fetch:url=>{
+    requests.push(url)
+    return new Promise(resolve=>{release=resolve})
+  }})
+  v.strategy={optimization:{key:'old'}}
+  const pending=v.optPost('diagnose')
+  const fresh={optimization:{key:'new'}}
+  v.strategy=fresh
+  let refreshed=false
+  v.refresh=async manual=>{refreshed=manual}
+  release({ok:true,json:async()=>({ok:true})})
+  await pending
+  assert.equal(v.strategy,fresh)
+  assert.equal(refreshed,true)
+  assert.match(v.optMessage,/历史/)
+  v.$refs={timeoutEditor:{isDirty:true},modelEditor:{dirty:true}}
+  await v.optPost('apply',{profile:'review'})
+  await v.optPost('apply',{stage:'small'})
+  assert.deepEqual(requests,['/diagnose'])
+})
+
+test('optimization orders active failures first and collapses data gaps only in All',()=>{
+  const v=board([])
+  const items=[['data','faint'],['incident','faint'],['process','warn'],['incident','bad']]
+  v.strategy={optimization:{local:items.map(([kind,tone],id)=>({kind,tone,id}))}}
+  assert.equal(v.visibleItems.map(i=>i.id).join(),'3,1,2')
+  assert.equal(v.optFilters.map(i=>i.count).join(),'4,2,1,1')
+  v.optFilter='data'
+  assert.equal(v.visibleItems[0].id,0)
+  v.optFilter='all'
+  v.dataOpen=true
+  assert.equal(v.visibleItems.length,4)
+  v.optFilter='incident'
+  assert.equal(v.visibleItems.length,2)
 })

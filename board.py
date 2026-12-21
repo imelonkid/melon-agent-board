@@ -1,8 +1,15 @@
-"""Read-only local observer for antigravity-delegate. Python 3.10+."""
+"""Local observer and timeout controls for antigravity-delegate. Python 3.10+."""
 import argparse
+import threading
+import routing
+import coding
+import advisor
 import base64
 import json
 import re
+import os
+from contextlib import closing
+from policy_store import load_policy, update_policy
 import sqlite3
 import subprocess
 import sys
@@ -12,22 +19,29 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from scoring import assess, rankings
-from strategy import SCHEMA as POLICY_SCHEMA, strategy, save_review
+from strategy import inspect_skill, SCHEMA as POLICY_SCHEMA, strategy, save_review
 
 DEFAULT = Path(__file__).resolve().parent / "data" / "events.db"
-SCHEMA = """
+SCHEMA = advisor.SCHEMA + coding.SCHEMA + """
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY, task TEXT NOT NULL, work TEXT NOT NULL,
   run TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT NOT NULL,
   at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS model_choices (seq INTEGER PRIMARY KEY, label TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS run_engines (run TEXT PRIMARY KEY, engine TEXT);
+CREATE TABLE IF NOT EXISTS run_controls (run TEXT PRIMARY KEY, extra INTEGER, stop INTEGER);
+CREATE TABLE IF NOT EXISTS event_timeouts (seq INTEGER PRIMARY KEY, policy TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage_counts (seq INTEGER PRIMARY KEY, counts TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS event_reasons (seq INTEGER PRIMARY KEY, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_prompts (run TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assessments (task TEXT PRIMARY KEY, through_seq INTEGER, report TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS task_titles (task TEXT PRIMARY KEY, title TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS work_titles (task TEXT NOT NULL, work TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY (task, work));
+CREATE TABLE IF NOT EXISTS task_projects (task TEXT PRIMARY KEY, project TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS project_titles (project TEXT PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS takeovers (run TEXT PRIMARY KEY, reason TEXT NOT NULL,
+  at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
 CREATE INDEX IF NOT EXISTS run_events ON events(run,seq);
 """
 UI = Path(__file__).resolve().parent / "ui"
@@ -58,19 +72,63 @@ def failure_reason(problems):
     return "，".join(label if n == 1 else f"{label} {n} 次" for label, n in counts.items())
 
 
-def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None):
+def timeout_policy(data):
+    if not isinstance(data, dict):
+        return None
+    values = {k: data.get(k) for k in ("idle_seconds", "deadline_seconds", "max_seconds")}
+    if not all(type(v) is int and 0 < v <= 2**53 - 1 for v in values.values()):
+        return None
+    if not values["idle_seconds"] <= values["deadline_seconds"] <= values["max_seconds"]:
+        return None
+    for key in ("grace_seconds", "extra_seconds", "version"):
+        if type(data.get(key)) is int and 0 <= data[key] <= 2**53 - 1:
+            values[key] = data[key]
+    for key in ("grace_used", "controllable"):
+        if type(data.get(key)) is bool:
+            values[key] = data[key]
+    if data.get("profile") in ("review", "implement", "complex", "assets"):
+        values["profile"] = data["profile"]
+    if data.get("reason") in ("idle", "limit", "stopped"):
+        values["reason"] = data["reason"]
+    return values
+
+
+def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None, timeout=None):
     with db:
         event = db.execute("INSERT INTO events(task,work,run,kind,tool) VALUES(?,?,?,?,?)",
                    (*key, kind, tool))
         if reason:
             db.execute("INSERT INTO event_reasons VALUES(?,?)", (event.lastrowid, reason))
+        if timeout:
+            db.execute("INSERT INTO event_timeouts VALUES(?,?)", (event.lastrowid, json.dumps(timeout)))
         if usage:
             db.execute("INSERT INTO usage_counts VALUES(?,?)", (event.lastrowid, json.dumps(usage)))
         if selected_model:
             db.execute("INSERT INTO model_choices VALUES(?,?)", (event.lastrowid, selected_model))
 
 
-def capture(path, task, work, command, source=None):
+def assign_project(db, task, project, title=None):
+    with db:
+        if not db.execute("SELECT 1 FROM events WHERE task=?", (task,)).fetchone():
+            raise ValueError("任务不存在")
+        db.execute("INSERT OR REPLACE INTO task_projects VALUES(?,?)", (task, project))
+        if title:
+            db.execute("INSERT OR REPLACE INTO project_titles VALUES(?,?)", (project, title))
+
+
+def takeover(db, run, reason):
+    # Delivery is a separate decision. Keep the failed run and its score intact.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        latest = db.execute("""SELECT run, kind FROM events WHERE (task,work) =
+            (SELECT task,work FROM events WHERE run=? LIMIT 1) ORDER BY seq DESC LIMIT 1""", (run,)).fetchone()
+        if not latest or latest[0] != run or latest[1] not in ("failed", "rejected"):
+            raise ValueError("仅可接管分工最近一次未完成或验收未通过的委派")
+        if not db.execute("INSERT OR IGNORE INTO takeovers(run,reason) VALUES(?,?)", (run, reason)).rowcount:
+            raise ValueError("已登记接管")
+
+
+def capture(path, task, work, command, source=None, project=None, *, internal=None):
     run = uuid.uuid4().hex
     key = task, work, run
     db = None
@@ -79,15 +137,29 @@ def capture(path, task, work, command, source=None):
     initialized = False
     selected_model = None
     usage = None
+    timeout = None
     try:
         db = connect(path)
+        if project:
+            with db:
+                db.execute("INSERT OR IGNORE INTO task_projects VALUES(?,?)", (task, project))
         append(db, key, "start")
         print("run_id=" + run, file=sys.stderr)
     except (OSError, sqlite3.Error) as exc:
         print("采集未启动", type(exc).__name__, file=sys.stderr)
         db = None
 
-    if db is not None and source is not None:
+    if internal is not None:
+        if db is None:
+            raise ValueError("受控编码要求看板记录可用")
+        internal["run"] = run
+        if internal["role"] == "author":
+            with db:
+                db.execute("INSERT INTO code_reviews(author) VALUES(?)", (run,))
+        else:
+            with db:
+                db.execute("UPDATE code_reviews SET reviewer=? WHERE author=?", (run,internal["author"]))
+    if internal is None and db is not None and source is not None:
         prompt = source.read()
         source.seek(0)
         try:
@@ -100,17 +172,21 @@ def capture(path, task, work, command, source=None):
         nonlocal db
         if db is not None:
             try:
-                append(db, key, kind, tool, selected_model, usage, reason)
+                append(db, key, kind, tool, selected_model, usage, reason, timeout)
             except sqlite3.Error as exc:
                 print("采集中断", type(exc).__name__, file=sys.stderr)
                 db.close()
                 db = None
 
     try:
-        with subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE) as child:
+        env = dict(os.environ, MELON_BOARD_POLICY=str(policy_path(path)))
+        if db is not None:
+            env.update(MELON_BOARD_DB=str(path.resolve()), MELON_BOARD_RUN=run)
+        with subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, env=env) as child:
             for line in child.stdout:
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
+                if internal is None:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
                 try:
                     data = json.loads(line)
                 except (ValueError, UnicodeError):
@@ -119,14 +195,34 @@ def capture(path, task, work, command, source=None):
                 if not isinstance(data, dict):
                     continue
                 event = data.get("event")
+                if event in ("init", "step_update", "timeout_update", "result"):
+                    previous = timeout
+                    timeout = timeout_policy(data.get("timeout"))
+                    if event == "timeout_update" and timeout:
+                        added = timeout.get("extra_seconds", 0) - (previous or {}).get("extra_seconds", 0)
+                        timeout["update"] = f"人工延时 {added//60} 分钟" if added else "触发一次宽限"
                 if event == "init":
+                    if db is not None and data.get("engine") == "claude":
+                        if data.get("stage") in routing.PATCHES:
+                            with db:
+                                db.execute("INSERT OR IGNORE INTO code_reviews(author) VALUES(?)", (run,))
+                        with db:
+                            db.execute("INSERT OR REPLACE INTO run_engines VALUES(?,?)",(run,"Claude Code"))
                     initialized = True
                     record("init")
-                elif event == "step_update":
+                elif event in ("step_update", "timeout_update"):
                     tool = data.get("tool")
                     record("step", tool if tool in ("read_file", "list_dir", "grep_search") else "")
                 elif event == "result":
+                    if internal is not None:
+                        internal["response"] = data.get("response")
                     failure = failure_reason(data.get("problems"))
+                    if timeout and timeout.get("reason") == "stopped":
+                        failure = "人工停止，需核对已执行的操作"
+                    elif timeout and timeout.get("reason"):
+                        failure = ("无有效进展，委派超时" if timeout["reason"] == "idle"
+                                   else "已达到委派总时限") + "，需核对已执行的操作"
+
                     raw = data.get("usage")
                     if isinstance(raw, dict):
                         usage = {k: raw[k] for k in ("input_tokens", "output_tokens", "thinking_tokens",
@@ -159,6 +255,8 @@ def review(db, run, decision, reason=None):
                          (run,)).fetchone()
         if not row or row[2] != "submitted":
             raise ValueError("仅待复核轮次可以验收")
+        if decision == "accepted":
+            coding.require_pass(db, run)
         append(db, (row[0], row[1], run), decision, reason=reason)
 
 
@@ -201,24 +299,40 @@ def set_title(db, task, task_title, work=None, work_title=None):
 
 def history(db):
     runs = {}
-    for task, work, run, kind, tool, at, model, counts, reason in db.execute(
-            "SELECT task,work,run,kind,tool,at,label,counts,reason FROM events LEFT JOIN model_choices USING(seq) "
-            "LEFT JOIN usage_counts USING(seq) LEFT JOIN event_reasons USING(seq) ORDER BY seq"):
+    for task, work, run, kind, tool, at, model, counts, reason, policy in db.execute(
+            "SELECT task,work,run,kind,tool,at,label,counts,reason,policy FROM events LEFT JOIN model_choices USING(seq) "
+            "LEFT JOIN usage_counts USING(seq) LEFT JOIN event_reasons USING(seq) "
+            "LEFT JOIN event_timeouts USING(seq) ORDER BY seq"):
         runs.setdefault(run, dict(task=task, work=work, run=run, events=[]))
         event = dict(kind=kind, tool=tool, at=at)
         if reason:
             event["reason"] = reason
+        if policy:
+            event["timeout"] = json.loads(policy)
         if counts:
             event["usage"] = json.loads(counts)
         if model:
             event["selected_model"] = model
         runs[run]["events"].append(event)
+    for run,engine in db.execute("SELECT run,engine FROM run_engines"):
+        runs[run]["engine"] = engine
+    for author,reviewer,rev,verdict in db.execute("SELECT author,reviewer,rev,verdict FROM code_reviews"):
+        runs[author]["audit"] = dict(reviewer=reviewer,rev=rev,verdict=verdict)
+        if reviewer:
+            runs[reviewer]["reviews"] = author
     reports = dict(db.execute(
         "SELECT a.task, a.report FROM assessments a JOIN events e ON e.task=a.task "
         "GROUP BY a.task HAVING MAX(e.seq)=a.through_seq"))
     task_titles = dict(db.execute("SELECT task, title FROM task_titles"))
     work_titles = {(t, w): title for t, w, title in db.execute("SELECT task, work, title FROM work_titles")}
+    projects = {t: (k, title or k) for t, k, title in db.execute(
+        "SELECT task, project, title FROM task_projects LEFT JOIN project_titles USING(project)")}
+    takeovers = {run: dict(reason=reason, at=at) for run, reason, at in db.execute("SELECT run,reason,at FROM takeovers")}
     for r in runs.values():
+        if r["task"] in projects:
+            r["project"], r["projectTitle"] = projects[r["task"]]
+        if r["run"] in takeovers:
+            r["takeover"] = takeovers[r["run"]]
         if r["task"] in task_titles:
             r["taskTitle"] = task_titles[r["task"]]
         if (r["task"], r["work"]) in work_titles:
@@ -238,22 +352,128 @@ def evaluate(db, task, report):
     return result
 
 
+def policy_path(path):
+    if path.resolve() == DEFAULT.resolve():
+        return Path.home()/".config/melon-board/timeouts.db"
+    return path.resolve().with_suffix(".timeouts.db")
+
+
+def board_strategy(db, runs):
+    result = strategy(db, runs)
+    if db is not None:
+        name = db.execute("PRAGMA database_list").fetchone()[2]
+        if name:
+            result["timeouts"] = load_policy(policy_path(Path(name)))
+            if routing.LABELS.keys()-routing.LEAD-routing.PATCHES.keys() <= result["presets"].keys():
+                result["models"] = routing.routes(policy_path(Path(name)).with_suffix(".routes.db"),result["presets"])
+
+            result["optimization"] = advisor.analyze(db, runs, result)
+    return result
+
+
+def control(db, body):
+    run, minutes = body.get("run"), body.get("minutes")
+    if not isinstance(run, str) or not re.fullmatch("[a-f0-9]{32}", run) or type(minutes) is not int or minutes not in (0, 5, 10):
+        raise ValueError("无效的控制请求")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT kind,policy FROM events LEFT JOIN event_timeouts USING(seq) "
+                         "WHERE run=? ORDER BY seq DESC LIMIT 1", (run,)).fetchone()
+        if not row or row[0] not in ("init", "step") or not row[1]:
+            raise RuntimeError("任务不在执行中")
+        timer = json.loads(row[1])
+        if not timer.get("controllable") or (minutes and not timer.get("profile")):
+            raise RuntimeError("本轮不支持该操作")
+        extra = timer["extra_seconds"]
+        previous = db.execute("SELECT extra,stop FROM run_controls WHERE run=?", (run,)).fetchone()
+        if previous and (previous[1] or (minutes and previous[0] != extra)):
+            raise RuntimeError("请求已发送，请等待脚本响应")
+        if minutes and (body.get("extra") != extra or timer["max_seconds"] + minutes*60 > 86400):
+            raise RuntimeError("时限有更新或已达 24 小时上限")
+        db.execute("INSERT OR REPLACE INTO run_controls VALUES(?,?,?)", (run, extra + minutes*60, int(not minutes)))
+    return {"pending": True}
+
+
 def page(runs, live=False, db=None):
     """Embed escaped data last, outside the Vue template."""
-    payload = json.dumps({"live": live, "runs": runs, "rankings": rankings(runs), "strategy": strategy(db, runs)}, ensure_ascii=False).replace("<", "\\u003c")
+    payload = json.dumps({"live": live, "runs": runs, "rankings": rankings(runs), "strategy": board_strategy(db, runs)}, ensure_ascii=False).replace("<", "\\u003c")
     template = (UI / "canvas.html").read_text(encoding="utf-8")
     icon = "data:image/svg+xml;base64," + base64.b64encode((UI / "favicon.svg").read_bytes()).decode("ascii")
     vendor = UI / "vendor"
     vue = (vendor / "vue-3.5.46.js").read_text(encoding="utf-8")
     license_text = (vendor / "LICENSE").read_text(encoding="utf-8")
+    app = (UI / "canvas.js").read_text(encoding="utf-8")
+    editor = "\n".join((UI / name).read_text(encoding="utf-8") for name in ("policy-editor.js","model-editor.js"))
+    styles = "\n".join((UI / name).read_text(encoding="utf-8") for name in ("canvas.css", "policy-editor.css", "model-editor.css"))
     return (template.replace("__ICON__", icon)
             .replace("/* VUE */", f"/*{license_text}*/\n{vue}")
-            .replace("/* APP */", (UI / "canvas.js").read_text(encoding="utf-8"))
-            .replace("/* CSS */", (UI / "canvas.css").read_text(encoding="utf-8"))
+            .replace("/* APP */", app.replace("/* POLICY EDITOR */", editor))
+            .replace("/* CSS */", styles)
             .replace("__DATA__", payload))
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        if (self.path not in ("/policy", "/control", "/routes", "/suggest", "/diagnose", "/apply") or self.headers.get("Host") != host
+                or self.headers.get("Origin") != "http://" + host or self.headers.get("X-Board-Action") != "1"
+                or self.headers.get_content_type() != "application/json"):
+            self.send_error(403)
+            return
+        status = 200
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError("请求长度无效")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("请求格式无效")
+            if self.path in ("/diagnose", "/apply"):
+                with closing(connect(self.server.path)) as db:
+                    runs = history(db)
+                    state = board_strategy(db, runs)
+                    if body.get("key") != state["optimization"]["key"]:
+                        raise RuntimeError("任务或配置已变化，请刷新后重新确认")
+                    if self.path == "/diagnose":
+                        advisor.diagnose(db, runs, state)
+                    else:
+                        advisor.apply_change(policy_path(self.server.path), state, body.get("change"))
+                    result = {"ok": True}
+            elif self.path in ("/routes","/suggest"):
+                path = policy_path(self.server.path).with_suffix(".routes.db")
+                presets = inspect_skill()["presets"]
+                if routing.LABELS.keys()-routing.LEAD-routing.PATCHES.keys()-presets.keys():
+                    raise RuntimeError("当前委派脚本未提供完整模型预设")
+                policy = routing.routes(path,presets)
+                if type(body.get("version")) is not int or body["version"]!=policy["version"]:
+                    raise RuntimeError("策略版本已变化，请刷新")
+                if self.path == "/routes":
+                    routing.save(path,policy,body.get("routes"))
+                    result = routing.routes(path,presets)
+                else:
+                    with closing(connect(self.server.path)) as db:
+                        stats = rankings(history(db))
+                    result = routing.suggest(policy,stats)
+            elif self.path == "/policy":
+                if set(body) not in ({"version", "profiles"}, {"version", "rollback"}):
+                    raise ValueError("策略字段无效")
+                result = update_policy(policy_path(self.server.path), body.pop("version"), **body)
+            else:
+                with closing(connect(self.server.path)) as db:
+                    result = control(db, body)
+        except routing.SuggestionError as exc:
+            status, result = exc.status, {"error": str(exc)}
+        except (ValueError, RuntimeError) as exc:
+            status, result = (409 if isinstance(exc, RuntimeError) else 400), {"error": str(exc)}
+        except (sqlite3.Error, OSError):
+            status, result = 503, {"error": "本机数据库不可用，请检查权限或稍后重试"}
+        payload = json.dumps(result).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):
         prompt = re.fullmatch(r"/prompt/([0-9a-f]{32})", self.path)
         if (self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}"
@@ -269,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 runs = history(db)
                 if self.path == "/events":
-                    body = json.dumps(dict(runs=runs, rankings=rankings(runs), strategy=strategy(db, runs))).encode()
+                    body = json.dumps(dict(runs=runs, rankings=rankings(runs), strategy=board_strategy(db, runs))).encode()
                 else:
                     body, mime = page(runs, live=True, db=db).encode(), "text/html"
         finally:
@@ -297,16 +517,77 @@ def short_reason(value):
     return value.strip()
 
 
+def dispatch(args, parser):
+    from projects import detect_project
+
+    # An explicit legacy script keeps its original protocol, including draft-only stages.
+    legacy = args.action == "run" and args.args and not args.args[0].startswith("-")
+    script = Path(args.args.pop(0)) if legacy else routing.delegate_script()
+    if not script.is_file():
+        parser.error(f"找不到委派脚本 {script}，请检查 antigravity-delegate 安装位置")
+
+    if args.action == "run":
+        # Never interpret flags belonging to the local test command as routing options.
+        probe = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        probe.add_argument("--cwd", type=Path, required=not legacy)
+        probe.add_argument("--stage", action="append", default=[])
+        probe.add_argument("--check", nargs=argparse.REMAINDER)
+        options, _ = probe.parse_known_args(args.args)
+        args.cwd = options.cwd
+        if not legacy:
+            if len(options.stage) > 1:
+                parser.error("每轮只能指定一个 --stage")
+            if options.stage and options.stage[0] in routing.PATCHES:
+                if args.save_prompt:
+                    parser.error("受控编码不支持 --save-prompt")
+                patch = argparse.ArgumentParser(prog="board.py run TASK WORK", allow_abbrev=False)
+                coding.add_options(patch)
+                patch.parse_args(args.args, namespace=args)
+                args.action = "code"
+            elif options.check is not None:
+                parser.error("--check 仅适用于 small、unit、fix")
+
+    root = getattr(args, "project_root", None) or args.cwd
+    if not args.project and root:
+        args.project = detect_project(root)
+    if args.action == "code":
+        with closing(connect(args.db)) as db:
+            try:
+                return coding.execute(db, args, capture, review)
+            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                parser.error(str(exc))
+
+    command = [sys.executable, str(script), *args.args]
+    if args.save_prompt:
+        with tempfile.TemporaryFile() as source:
+            source.write(sys.stdin.buffer.read())
+            source.seek(0)
+            return capture(args.db, args.task, args.work, command, source, args.project)
+    return capture(args.db, args.task, args.work, command, project=args.project)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, default=DEFAULT)
     sub = parser.add_subparsers(dest="action", required=True)
-    run = sub.add_parser("run")
+    coding.add_parser(sub,alias)
+    run = sub.add_parser("run", help="发起委派，自动定位 antigravity-delegate",
+                         usage="%(prog)s [看板选项] task work --cwd DIR --stage STAGE [委派参数]",
+                         epilog="small、unit、fix 走独立审核，必须指定 --edit FILE 和末尾的 --check COMMAND。"
+                                "其他阶段将参数交给已安装的执行器。")
+    run.add_argument("--project", type=alias)
+    run.add_argument("--project-root", type=Path)
+    group = sub.add_parser("project")
+    group.add_argument("task", type=alias)
+    group.add_argument("project", type=alias)
+    group.add_argument("--title", type=short_reason)
+    delivered = sub.add_parser("takeover")
+    delivered.add_argument("run")
+    delivered.add_argument("reason", type=short_reason)
     run.add_argument("--save-prompt", action="store_true", help="在本机记录本轮标准输入中的委派提示词")
     run.add_argument("task", type=alias)
     run.add_argument("work", type=alias)
-    run.add_argument("delegate", type=Path)
-    run.add_argument("args", nargs=argparse.REMAINDER)
+    run.add_argument("args", nargs=argparse.REMAINDER, help="执行器参数，旧版可在参数前显式指定脚本路径")
     check = sub.add_parser("review")
     check.add_argument("run")
     check.add_argument("decision", choices=["accepted", "rejected"])
@@ -326,17 +607,19 @@ def main():
     sub.add_parser("snapshot")
     sub.add_parser("serve").add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    if args.action == "run":
-        command = [sys.executable, str(args.delegate), *args.args]
-        if args.save_prompt:
-            with tempfile.TemporaryFile() as source:
-                source.write(sys.stdin.buffer.read())
-                source.seek(0)
-                return capture(args.db, args.task, args.work, command, source)
-        return capture(args.db, args.task, args.work, command)
+    if args.action in ("run", "code"):
+        return dispatch(args, parser)
     db = connect(args.db)
     try:
-        if args.action in ("review", "explain"):
+        if args.action in ("project", "takeover"):
+            try:
+                if args.action == "project":
+                    assign_project(db, args.task, args.project, args.title)
+                else:
+                    takeover(db, args.run, args.reason)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif args.action in ("review", "explain"):
             try:
                 if args.action == "explain":
                     explain(db, args.run, args.reason)
@@ -369,6 +652,7 @@ def main():
     if args.action == "serve":
         with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
             server.path = args.db
+            threading.Thread(target=routing.sync,daemon=True).start()
             print(f"http://127.0.0.1:{server.server_port}/", flush=True)
             server.serve_forever()
 

@@ -1,0 +1,393 @@
+.pe-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.pe-empty {
+  color: var(--sub);
+  font-size: 12px;
+  padding: 6px 0;
+}
+
+.pe-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pe-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pe-ver {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.pe-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--sub);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.pe-badge-live {
+  color: var(--ink);
+}
+
+.pe-badge-off {
+  color: var(--sub);
+  opacity: 0.9;
+}
+
+.pe-badge-dirty {
+  color: var(--ink);
+  border-color: var(--ink);
+  background: var(--paper);
+}
+
+.pe-badge-cur {
+  color: var(--ink);
+  background: var(--paper);
+}
+
+.pe-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--sub);
+}
+
+.pe-hint strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.pe-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.pe-banner-warn {
+  border-color: var(--warn);
+  background: rgba(217, 119, 6, 0.08);
+  color: var(--ink);
+}
+
+.pe-banner-err {
+  border-color: var(--bad);
+  background: rgba(220, 38, 38, 0.08);
+  color: var(--bad);
+}
+
+.pe-banner-ok {
+  border-color: var(--line);
+  background: var(--bg);
+  color: var(--sub);
+}
+
+.pe-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+}
+
+.pe-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.pe-table th,
+.pe-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.pe-table tbody tr:last-child th,
+.pe-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.pe-table thead th {
+  background: var(--bg);
+  color: var(--sub);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pe-col-name {
+  width: 28%;
+}
+
+.pe-unit {
+  font-weight: 400;
+  font-size: 11px;
+}
+
+.pe-row-name {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.pe-row-name span {
+  display: inline-block;
+}
+
+.pe-key {
+  margin-left: 5px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--sub);
+}
+
+.pe-input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 4px 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.pe-input:focus {
+  outline: none;
+  border-color: var(--ink);
+}
+
+.pe-input:disabled {
+  background: var(--bg);
+  color: var(--sub);
+  cursor: not-allowed;
+}
+
+.pe-input-bad {
+  border-color: var(--bad);
+}
+
+.pe-invalid {
+  font-size: 12px;
+  color: var(--bad);
+}
+
+.pe-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.pe-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 11px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pe-btn:hover:not(:disabled) {
+  background: var(--bg);
+}
+
+.pe-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.pe-btn-primary {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.pe-btn-primary:hover:not(:disabled) {
+  background: var(--ink);
+  opacity: 0.9;
+}
+
+.pe-btn-sm {
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: 5px;
+}
+
+.pe-history {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.pe-history-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pe-history-toggle:hover {
+  color: var(--ink);
+}
+
+.pe-caret {
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+.pe-caret-open {
+  transform: rotate(90deg);
+}
+
+.pe-history-body {
+  margin-top: 6px;
+}
+
+.pe-history-empty {
+  font-size: 12px;
+  color: var(--sub);
+  padding: 4px 0;
+}
+
+.pe-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pe-history-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.pe-history-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.pe-history-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.pe-source,
+.pe-time,
+.pe-summary {
+  color: var(--sub);
+  font-size: 11px;
+}
+
+.pe-time,
+.pe-summary {
+  font-variant-numeric: tabular-nums;
+}
+
+.pe-summary {
+  word-break: break-word;
+}
+
+.pe-history-ops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pe-confirm-tip {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+@media (max-width: 560px) {
+  .pe-table th,
+  .pe-table td {
+    padding: 5px 5px;
+  }
+
+  .pe-col-name {
+    width: 24%;
+  }
+
+  .pe-key {
+    display: block;
+    margin-left: 0;
+  }
+
+  .pe-unit {
+    display: none;
+  }
+
+  .pe-input {
+    padding: 4px 5px;
+  }
+
+  .pe-actions {
+    justify-content: stretch;
+  }
+
+  .pe-actions .pe-btn {
+    flex: 1 1 120px;
+  }
+
+  .pe-history-ops {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}

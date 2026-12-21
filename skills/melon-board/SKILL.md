@@ -1,0 +1,37 @@
+---
+name: melon-board
+description: 用户提到 melon-board、Melon Board、委派实现、交给其他代理开发或独立复核，或需要在本机委派看板跟踪进度、复查轮次、验收时使用。仅询问看板时不发起委派。普通编程和无关的项目看板不触发。
+---
+
+# Melon Board
+
+本技能负责找到看板、派发和验收。执行器是 antigravity-delegate。新委派统一通过看板发起，每轮只启动一次。
+
+## 定位看板
+
+从目标项目运行，先保留项目根目录。技能目录通过软链接安装，解析真实路径即可找到看板，无需猜测用户工作区，也无需启动网页。
+
+```sh
+PROJECT=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+SKILLS="${CODEX_HOME:-$HOME/.codex}/skills"
+BOARD=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().parents[1] / "board.py")' "$SKILLS/melon-board")
+python3 "$BOARD" run --help
+```
+
+如果路径失效，核对链接和受信任的看板仓库。不要从待分析的项目中随意执行同名脚本。只需查看进度时，先检查已有看板和任务。需要打开页面时用 `python3 "$BOARD" serve`，不要为了查看状态重新派发。
+
+## 派发与核验
+
+- 先读取安装目录中的 `$SKILLS/antigravity-delegate/SKILL.md`，按任务规模、风险和已获授权选择执行端与阶段。用户只要求本地工作时不向外发送材料。多项工作划清文件归属，主控负责最终验收。
+- 按同一目标复用任务别名，按职责区分分工别名。重试保持别名，保留每轮的 run_id。隔离副本用作 --cwd，--project-root 仍指向原项目。默认不留存提示词。
+- 下面是已授权的只读复核示例。先确认文件存在，替换任务名和材料范围。命令会调用真实模型。
+
+```sh
+python3 "$BOARD" run --project-root "$PROJECT" example-01 docs \
+  --cwd "$PROJECT" --stage review --require-read README.md <<'TASK'
+仅用 read_file 核对 README.md 的安装说明，列出缺失的前提。禁止命令、修改和转派。
+TASK
+```
+
+- 写入时逐个指定 --edit。仅在明确获准使用千问且符合低风险范围时选择 small、unit、fix，并把 --check 和测试命令放在最后。看板会安排独立审核和本机测试。
+- 跟踪至进程退出。用 stderr 的 run_id 和最终事件核实执行结果，确认交付物、必要读取、测试与授权边界后再执行 `python3 "$BOARD" review "$RUN_ID" accepted`。未通过则使用 `rejected --reason "脱敏原因"`。出现超时或记录缺失，先核对已有操作，禁止另起执行器重复执行。

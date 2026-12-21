@@ -1,0 +1,4 @@
+interface:
+  display_name: "Melon Board"
+  short_description: "统一发起研发委派，查看看板进度，追踪独立审核与本机验收结果"
+  default_prompt: "用 $melon-board 拆分并委派当前已授权的研发任务，跟踪进度并核对交付。"
