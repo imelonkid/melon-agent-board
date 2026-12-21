@@ -383,6 +383,48 @@ test('phase, deadline, retry and acceptance reflect only the visible events',()=
   assert.equal(v.fixed({mode:'dynamic',idle_seconds:60,max_seconds:60}),false)
 })
 
+test('independent rejection keeps its score when the lead takes over',()=>{
+  const author=row('author','code',1,'submitted','rejected')
+  author.events[1].selected_model='author-model'
+  author.audit={reviewer:'review',verified:true,rev:'abc'}
+  author.takeover={at:new Date(4).toISOString()}
+  author.assessment={score:44,scores:{author:44},rework_runs:[]}
+  const v=board([author])
+  assert.equal(v.models[0].score,'44.0')
+  assert.equal(v.reliability.find(a=>a.name==='Antigravity').takeovers,1)
+  v.rows[0].audit.verified=false
+  assert.equal(v.models.length,0)
+})
+
+test('drafts require explicit consent and live current evidence',async()=>{
+  const log=[]
+  let accepted=false
+  const v=board([],()=>{},{
+    confirm:()=>accepted,
+    fetch:async(url,options)=>{log.push({url,options});return {ok:false,json:async()=>({error:'已过期'})}}
+  })
+  const change={profile:'review',field:'idle',old:5,value:7}
+  v.analysis={stale:false}
+  v.strategy={optimization:{key:'proof',drafts:[change]}}
+  v.refresh=async()=>{}
+  accepted=true
+  await v.applyDraft(change)
+  v.live=true
+  v.analysis.stale=true
+  assert.equal(v.drafts.length,0)
+  await v.applyDraft(change)
+  v.analysis.stale=false
+  accepted=false
+  await v.applyDraft(change)
+  assert.equal(log.length,0)
+  accepted=true
+  await v.applyDraft(change)
+  assert.equal(log.length,1)
+  assert.equal(log[0].url,'/apply-draft')
+  assert.deepEqual(JSON.parse(log[0].options.body),{key:'proof',change})
+  assert.equal(v.draftMessage,'已过期')
+})
+
 test('quality excludes unverified outputs even if legacy scores exist',()=>{
   const rows=['failed','unknown','accepted','review_blocked','integration','pending','takeover','valid'].map((k,i)=>{
     const r=row(k,k,i*10,...(['failed','unknown','accepted'].includes(k)?[k]:k==='pending'?['submitted']:['submitted','rejected']))

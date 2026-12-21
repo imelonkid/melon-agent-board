@@ -65,7 +65,8 @@ const failureLabel=r=>failureOf(r)?.label||timeoutReasons[timeoutOf(r)?.reason]|
 const stateLabel=r=>failureLabel(r)||phases[r.events.at(-1).phase]||labels[status(r)]
 const fixed=t=>t.mode?t.mode==='fixed':t.max_seconds===t.idle_seconds
 // Match scoring.delivered even for snapshots containing obsolete per-run scores.
-const delivered=r=>['accepted','rejected'].includes(status(r))&&!r.takeover&&
+const delivered=r=>['accepted','rejected'].includes(status(r))&&
+  (!r.takeover||(status(r)==='rejected'&&r.audit?.verified))&&
   r.events.some(e=>e.kind==='submitted')&&!r.events.some(e=>
     ['failed','unknown'].includes(e.kind)||e.failure||e.timeout?.reason)
 const runScore=(r,report)=>delivered(r)?report?.scores?.[r.run]:null
@@ -127,6 +128,7 @@ const app=Vue.createApp({
     menu:[['home','总览','layout'],['history','任务中心','layers'],['documents','任务交接','list'],['policy','代理策略','tree'],['analysis','数据分析','bars']],
     documents:seed.documents||[],analysis:seed.analysis,
     strategy:seed.strategy,policyTab:0,finding:null,
+    applying:false,draftMessage:'',
     grading:'全部',failureFilter:'',now:Date.now(),
     category:'',modelFilter:'',plotMode:0,periodOnly:false,
     screen:'home',detail:false,collapsed:innerWidth<1080,filter:'',scope:'全部',ranks:seed.rankings,traceZoom:1,
@@ -180,6 +182,7 @@ const app=Vue.createApp({
     recent(){return this.screen==='analysis'&&!this.windowSize?this.summaries:this.summaries.slice(0,this.screen==='analysis'||this.periodOnly?this.windowSize||this.summaries.length:20)},
     ranges(){return [5,10,20].filter(n=>n<this.summaries.length).concat(0)},
     recentRuns(){return this.recent.flatMap(a=>a.runs)},
+    drafts(){return this.analysis?.stale?[]:this.strategy.optimization?.drafts||[]},
     reviewItems(){return this.strategy.review?.items||[]},
     reviewStatus(){return this.strategy.stale?'规则或任务已更新，旧诊断已失效。':'暂无主控诊断。'},
     evidenceStats(){
@@ -222,7 +225,8 @@ const app=Vue.createApp({
       return [...categories].map(name=>{
         const options=this.ranks.filter(r=>r.category===name)
         const suggested=this.analysis?.stale?null:this.analysis?.report?.suggestions?.find(s=>s.category===name)?.candidate
-        const winner=options.find(r=>r.model===suggested?.model && r.agent===suggested.agent && r.stage===suggested.stage)
+        const winner=options.find(r=>r.model===suggested?.model && r.agent===suggested.agent && r.stage===suggested.stage &&
+            r.role===suggested.role && r.capability===suggested.capability && r.route===suggested.route)
         return {name,options,winner,total:this.summaries.filter(a=>graded(a)&&a.report.category===name).length}
       })
     },
@@ -503,6 +507,26 @@ const app=Vue.createApp({
         this.cursor=Math.min(this.last,this.at+100*this.speed)
         if(this.at>=this.last)this.stop()
       },100)
+    },
+    draftLabel(item){
+      if(item.stage)return item.stage+' · '+item.old+' → '+item.value
+      return item.profile+' · '+(item.field==='idle'?'无进展时限':'总时限')+' '+item.old+' → '+item.value+' 分钟'
+    },
+    async applyDraft(change){
+      if(!this.live||this.offline||this.applying||!this.drafts.includes(change))return
+      const key=this.strategy.optimization.key
+      if(!confirm('确认保存为新策略版本？后续委派将使用此默认值。\n'+this.draftLabel(change)))return
+      this.applying=true
+      this.draftMessage=''
+      try{
+        const res=await fetch('/apply-draft',{method:'POST',
+          headers:{'Content-Type':'application/json','X-Board-Action':'1'},
+          body:JSON.stringify({key,change})})
+        const result=await res.json()
+        this.draftMessage=res.ok?'策略已保存，可在变更历史核对。':result.error
+        await this.refresh(true)
+      }catch{this.draftMessage='未收到有效响应，请刷新核对策略版本。'}
+      finally{this.applying=false}
     },
     async refresh(manual=false){
       if(!manual && this.paused)return
