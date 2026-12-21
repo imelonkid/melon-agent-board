@@ -4,7 +4,7 @@ import threading
 from policy_store import update_policy
 import routing
 from delegation.core import MAX_EXTENDED_SECONDS
-from delegation import decision, diagnostics
+from delegation import decision, diagnostics, sessions
 from analytics import worker, advisor
 import coding
 import base64
@@ -25,7 +25,7 @@ from scoring import assess, rankings, filter_reports
 from strategy import SCHEMA as POLICY_SCHEMA, strategy, save_review, policy_snapshot
 
 DEFAULT = Path(__file__).resolve().parent / "data" / "events.db"
-SCHEMA = decision.SCHEMA + coding.SCHEMA + advisor.SCHEMA + """
+SCHEMA = sessions.SCHEMA + decision.SCHEMA + coding.SCHEMA + advisor.SCHEMA + """
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY, task TEXT NOT NULL, work TEXT NOT NULL,
   run TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT NOT NULL,
@@ -107,11 +107,13 @@ def timeout_policy(data):
 
 
 def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None, timeout=None, *,
-           internal=None, project=None, phase=None, failure_code=None, require_plan=False, resolution=None):
+           internal=None, project=None, phase=None, failure_code=None, require_plan=False, resolution=None, session=None):
     with db:
         event = db.execute("INSERT INTO events(task,work,run,kind,tool) VALUES(?,?,?,?,?)",
                    (*key, kind, tool))
         if kind == "start":
+            if session:
+                sessions.bind(db, key, resolution, session)
             work = decision.record_run(db, *key, author=internal.get("author") if internal else None,
                                        require_plan=require_plan)
             if resolution:
@@ -154,7 +156,9 @@ def takeover(db, run, reason):
             raise ValueError("已登记接管")
 
 
-def capture(path, task, work, command, source=None, project=None, *, internal=None, legacy=False, require_plan=False):
+def capture(path, task, work, command, source=None, project=None, *, internal=None, legacy=False, require_plan=False, session=None):
+    if internal and internal["role"] == "reviewer":
+        session = None
     run = uuid.uuid4().hex
     key = task, work, run
     db = None
@@ -171,7 +175,7 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
             command, resolution = routing.preflight(command, policy_path(path))
         db = connect(path)
         append(db, key, "start", internal=internal, project=project, require_plan=require_plan,
-               resolution=resolution)
+               resolution=resolution, session=session)
         if codex:
             with db:
                 db.execute("INSERT INTO run_engines VALUES(?,?)", (run, "Codex"))
@@ -213,6 +217,10 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
 
     try:
         env = dict(os.environ, MELON_BOARD_POLICY=str(policy_path(path)))
+        env.pop("MELON_BOARD_SESSION", None)
+        binding = session.get("binding") if session else None
+        if binding:
+            env["MELON_BOARD_SESSION"] = json.dumps(binding)
         if db is not None:
             env.update(MELON_BOARD_DB=str(path.resolve()), MELON_BOARD_RUN=run)
         with subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, env=env) as child:
@@ -244,6 +252,12 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
                     if db is not None:
                         engine = data.get("engine")
                         with db:
+                            if binding and event == "init":
+                                try:
+                                    sessions.observe(db, run, binding, data)
+                                except ValueError as exc:
+                                    outcome, fault, failure = False, "protocol", str(exc)
+                                    continue
                             if engine == "claude" and data.get("stage") in routing.PATCHES:
                                 db.execute("INSERT OR IGNORE INTO code_reviews(author) VALUES(?)", (run,))
                             if engine in ("claude", "codex"):
@@ -259,6 +273,8 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
                             fields = [data.get(k) for k in ("stage", "requested_model", "thread_id")]
                             labels = [v if isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", v)
                                       else None for v in fields]
+                            if binding:
+                                labels[2] = None
                             if any(labels):
                                 db.execute("INSERT OR REPLACE INTO run_routes VALUES(?,?,?,?)", (run, *labels))
                 if event == "init":
@@ -414,6 +430,8 @@ def history(db):
         if model:
             event["selected_model"] = model
         runs[run]["events"].append(event)
+    for run,parent,action,reason in db.execute("SELECT run,parent,action,reason FROM run_sessions"):
+        runs[run]["session"] = dict(parent=parent, action=action, label=sessions.LABELS[action], reason=reason)
     for run,details in db.execute("SELECT run,details FROM run_resolutions"):
         runs[run]["resolution"] = json.loads(details)
     for run,engine in db.execute("SELECT run,engine FROM run_engines"):
@@ -623,7 +641,8 @@ def dispatch(args, parser):
     # An explicit legacy script keeps its original protocol, including draft-only stages.
     legacy = args.action == "run" and args.args and not args.args[0].startswith("-")
     script = Path(args.args.pop(0)) if legacy else routing.delegate_script()
-    capture_run = partial(capture, require_plan=args.action == "run" and not legacy)
+    builtin = args.action == "run" and not legacy
+    session = None
 
     if args.action == "run":
         # Never interpret flags belonging to the local test command as routing options.
@@ -640,8 +659,8 @@ def dispatch(args, parser):
                 parser.error("每轮只能指定一个 --engine")
             if options.engine:
                 script = routing.delegate_script(options.engine[0])
-                if options.engine == ["codex"] and (args.save_prompt or options.stage != ["review"]):
-                    parser.error("Codex 仅支持显式 review 且不留存输入")
+                if options.engine == ["codex"] and (args.save_prompt or options.stage not in (["review"],["design"])):
+                    parser.error("Codex 仅支持显式 review 或 design 且不支持 --save-prompt")
             if len(options.stage) > 1:
                 parser.error("每轮只能指定一个 --stage")
             if options.stage and options.stage[0] in routing.PATCHES:
@@ -656,13 +675,21 @@ def dispatch(args, parser):
             elif options.engine != ["codex"]:
                 # Reject abbreviations and unknown options before opt-in prompt capture.
                 from delegation.delegate import make_parser
-                make_parser().parse_args(args.args)
+                parsed = make_parser().parse_args(args.args)
+                if parsed.conversation:
+                    parser.error("请使用 run --recover RUN 续接看板轮次")
+                args.edit = parsed.edit
+                args.read = parsed.require_read
+                args.tools = parsed.require_tool
 
     if not script.is_file():
         parser.error(f"找不到委派脚本 {script}，请检查安装位置")
     root = getattr(args, "project_root", None) or args.cwd
     if not args.project and root:
         args.project = detect_project(root)
+    if builtin or legacy:
+        session = sessions.request(args, root, legacy)
+    capture_run = partial(capture, require_plan=builtin, session=session)
     if args.action == "code":
         with closing(connect(args.db)) as db:
             try:
@@ -691,6 +718,9 @@ def main():
                          usage="%(prog)s [看板选项] task work --cwd DIR --stage STAGE [委派参数]",
                          epilog="small、unit、fix 走独立审核，必须指定 --edit FILE 和末尾的 --check COMMAND。"
                                 "只读文本复核可用 --engine codex --model MODEL。")
+    sessions.options(run)
+    recovery = sub.add_parser("recovery", help="查看异常恢复建议，不启动执行端")
+    recovery.add_argument("run")
     run.add_argument("--project", type=alias)
     run.add_argument("--project-root", type=Path)
     group = sub.add_parser("project")
@@ -743,6 +773,12 @@ def main():
             if args.refresh:
                 worker.refresh(db, history)
             print(json.dumps(worker.latest(db), ensure_ascii=False, indent=2))
+        elif args.action == "recovery":
+            try:
+                action, reason = sessions.advice(db, args.run)
+                print(json.dumps(dict(action=action, reason=reason), ensure_ascii=False))
+            except ValueError as exc:
+                parser.error(str(exc))
         elif args.action == "task":
             try:
                 decision.execute(db, args)

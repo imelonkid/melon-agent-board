@@ -419,7 +419,7 @@ const app=Vue.createApp({
         const takeover=Date.parse(r.takeover?.at)<=this.at?r.takeover:null
         const route=events.some(e=>e.kind==='init')?r.route:null
         return {task:r.task,work:r.work,workTitle:r.workTitle,run:r.run,engine:r.engine,
-          retryOf:r.retryOf,route,takeover,events}
+          retryOf:r.retryOf,session:r.session,route,takeover,events}
       }).filter(r=>r.events.length)
     },
     visibleUsage(){
@@ -432,9 +432,10 @@ const app=Vue.createApp({
       const children=this.runs.map(({run},i)=>{
         const r=visible.get(run)
         const state=r?status(r):'future',last=r?.events.at(-1),limit=r&&timeoutOf(r)
-        const original=visible.get(r?.retryOf)
-        const retry=r&&this.visible.find(a=>a.retryOf===run&&status(a)==='accepted')
-        const relation=original?'重试 R'+this.ordinal(original):retry?'R'+this.ordinal(retry)+' 重试通过':''
+        const original=visible.get(r?.session?.parent||r?.retryOf)
+        const retry=r&&this.visible.find(a=>(a.session?.parent||a.retryOf)===run&&status(a)==='accepted')
+        const relation=original?(r.session?.label||'重试')+' R'+this.ordinal(original)
+          :retry?'R'+this.ordinal(retry)+' '+(retry.session?.label||'重试')+'通过':''
         const deadline=limit?(fixed(limit)?'固定':'动态')+'期限 '+duration(limit.deadline_seconds*1000):''
         const notes=[r?.takeover?'主控已接管':'',relation,deadline].filter(Boolean)
         return {id:run,name:this.names[i],record:r,state,label:r?stateLabel(r):labels.future,color:palette[state],

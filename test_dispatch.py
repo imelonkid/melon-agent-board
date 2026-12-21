@@ -20,10 +20,13 @@ db = Path(os.environ["MELON_BOARD_DB"])
 assert Path(os.environ["MELON_BOARD_POLICY"]) == db.with_suffix(".timeouts.db")
 with (db.parent / "calls").open("a") as f:
     print(json.dumps([run, args]), file=f)
+binding = json.loads(os.environ.get("MELON_BOARD_SESSION","null"))
+if "--require-read" in args:
+    assert binding is None
 prompt = sys.stdin.read()
 stage = args[args.index("--stage")+1]
 patch = stage in ("small", "unit", "fix")
-print(json.dumps(dict(event="init", stage=stage, engine="claude" if patch else "agy",
+print(json.dumps(dict(event="init", stage=stage, conversation_id="author-session" if binding else None, engine="claude" if patch else "agy",
                       model=args[args.index("--model")+1] if "--model" in args else None)))
 if patch:
     answer = json.dumps(dict(edits=[dict(file="file.txt", old="before", new="after")]))
@@ -85,7 +88,7 @@ class DispatchTests(unittest.TestCase):
 
     def test_single_capture_and_no_default_prompt_storage(self):
         self.plan("task", "review")
-        flags = ["--cwd", str(self.root), "--stage", "review", "--conversation", "t1"]
+        flags = ["--cwd", str(self.root), "--stage", "review", "--engine", "agy"]
         result = self.cli("run", "--project", "demo", "task", "review", *flags)
         self.assertEqual(result.returncode, 0, result.stderr)
         run, = board.history(self.connection)
@@ -94,6 +97,23 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(run["events"][-1]["kind"], "submitted")
         self.assertEqual(json.loads(result.stdout.splitlines()[-1])["response"], "sample input")
         self.assertFalse(self.connection.execute("SELECT 1 FROM run_prompts").fetchall())
+
+    def test_only_author_can_resume_after_independent_review_rejected(self):
+        self.plan("task","change")
+        args = ["task","change","--stage","unit",*self.options,*self.check]
+        first = self.cli("run","--keep-session",*args,verdict="fail")
+        self.assertNotEqual(first.returncode,0)
+        self.assertEqual(self.file.read_text(),"before")
+        author, reviewer = board.history(self.connection)
+        self.assertNotIn("session",reviewer)
+        recovery = self.cli("run","--recover",author["run"],"--checked",*args)
+        self.assertEqual(recovery.returncode,0,recovery.stderr)
+        self.assertEqual(self.file.read_text(),"after")
+        _,_,second,fresh = board.history(self.connection)
+        self.assertEqual(second["session"]["parent"],author["run"])
+        self.assertNotIn("session",fresh)
+        self.assertNotEqual(reviewer["run"],fresh["run"])
+        self.assertEqual(second["audit"]["verdict"],"tested")
 
     def test_plan_binds_agent_and_model_before_invocation(self):
         board.decision.update(self.connection, "bound", "plan", dict(

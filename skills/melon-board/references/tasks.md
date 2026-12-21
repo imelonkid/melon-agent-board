@@ -47,3 +47,20 @@ python3 "$BOARD" analyze
 ```
 
 close 和 assess 会异步触发本地统计，未刷新时显示 stale。用 analyze --refresh 可同步重算。统计不调用模型，不自动修改策略。
+
+## 会话与恢复
+
+先查当前计划。仅在项目和材料允许本地留存、多轮执行有收益时，给第一轮加 `--keep-session`。选项放在任务名之前。独立审查、诊断、敏感内容和 swarm 不开启。以下示例需要已登记的同名分工和千问授权，材料从标准输入传入。
+
+```sh
+python3 "$BOARD" run --keep-session example-01 plan --cwd "$PROJECT" --stage design --engine claude --model qwen4-max
+# 核实结果。待复核轮次先 review，然后设置 RUN_ID 为上一轮运行 ID。
+python3 "$BOARD" recovery "$RUN_ID"
+python3 "$BOARD" run --recover "$RUN_ID" example-01 plan --cwd "$PROJECT" --stage design --engine claude --model qwen4-max
+```
+
+- 每次派发产生新 run。超时不会自动重启。先确认进程已停，检查差异、测试、外部副作用及剩余预算。恢复的是会话上下文，进程内未保存的工作可能丢失。
+- 同一计划版本、分工、工作区、执行端、明确模型、阶段和文件范围可使用 `--recover RUN_ID`。仅从最近一轮恢复。Codex 的 design 仅接受授权文本，保留只读和禁用工具约束。Antigravity 仍需本轮读写授权。Claude Code 仍由看板执行候选校验、独立审核和测试。
+- 需要写入或收到 check 建议时，核对后加 `--checked`。重申当前输入、允许范围、完整验收条件和待办。审核者没有作者的历史，不能仅写“按上轮约定修改”。
+- 换模型、改派或缺少历史时，先按需更新计划，再加 `--recovery handoff --checked`，从标准输入提供脱敏成果、验证结果和剩余工作。确需全量重做时使用 `--recovery restart --checked`。两者均启动新会话，需要再次保留时加 `--keep-session`。原会话失效不会自动改派。实际由主控接管时按既有 takeover 流程登记。
+- Claude Code 使用指定会话，Codex 使用指定线程，Antigravity 使用指定对话。三者不互相传递原始历史。Board 默认不存提示词，CLI 可能在本机保留原文。结项清除 Board 的续接标识，历史导入只保留轮次关系。原生 CLI 日志遵循各自的保留设置。

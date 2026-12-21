@@ -20,6 +20,10 @@ fi
 
 新会话可用 `$melon-board`，也可以直接说“使用 Melon Board 委派实现”。技能沿软链接找到本仓库内的 `board.py`，请保留完整仓库。仅查看进度不会发起新任务。
 
+## 会话与异常恢复
+
+通过 `run --keep-session` 为获准保留材料的分工开启多轮会话。中断后先用 `python3 board.py recovery RUN_ID` 查看建议。主控检查产物后，用 `run --recover RUN_ID` 续接。每轮独立验收，结项清除看板保存的会话标识。详见[恢复流程与数据边界](skills/melon-board/references/tasks.md#会话与恢复)。
+
 ## 本地试用
 
 Python 3.10+，仅使用标准库。在仓库根目录执行以下命令打开本地看板，在「代理策略」中查看或编辑[模型与时限设置](docs/MODELS.md)。导出的快照只读。访问终端打印的本机 URL，按 Ctrl+C 停止。

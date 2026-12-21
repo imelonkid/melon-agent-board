@@ -479,6 +479,11 @@
       <small v-else class="source">离线快照不含委派提示词</small>
       <div class="details">
         <p v-if="node.original||node.retry">关联轮次 <button class="jumpRun" @click="pickRun(node.original||node.retry)">{{node.relation}} ›</button></p>
+        <template v-if="current.session">
+          <p v-if="!node.original">会话 <b>{{current.session.label}}</b></p>
+          <small class="source">{{current.session.reason}}</small>
+        </template>
+        <p v-if="node.original && node.retry">后续轮次 <button class="jumpRun" @click="pickRun(node.retry)">R{{ordinal(node.retry)}} 已验收 ›</button></p>
         <div v-if="current.takeover" class="run-reason"><b>主控已接管</b><div>{{current.takeover.reason}}</div></div>
         <template v-if="current.resolution">
           <p v-if="current.resolution.plannedOwner">计划 <b>{{current.resolution.plannedOwner}} {{current.resolution.plannedModel}}</b></p>

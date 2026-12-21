@@ -2,6 +2,7 @@
 import json
 import re
 import sys
+from delegation import sessions
 
 
 SCHEMA = """
@@ -228,6 +229,7 @@ def update(db, task, action, data, work=None):
                 raise ValueError("仍有运行未结束或等待验收")
             if doc["missing"]:
                 raise ValueError("仍有分工缺少有效交接或独立验收")
+            sessions.release(db, task)
             db.execute("INSERT INTO task_closures(task,revision,report) VALUES(?,?,?)",
                        (task, revision, json.dumps(data)))
         else:
