@@ -1,5 +1,7 @@
 """Local dispatch and event capture for Melon Board. Python 3.10+."""
 import argparse
+import threading
+from policy_store import update_policy
 import routing
 from delegation import decision, diagnostics
 from analytics import worker
@@ -19,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from scoring import assess, rankings, filter_reports
-from strategy import SCHEMA as POLICY_SCHEMA, strategy, save_review
+from strategy import SCHEMA as POLICY_SCHEMA, strategy, save_review, policy_snapshot
 
 DEFAULT = Path(__file__).resolve().parent / "data" / "events.db"
 SCHEMA = decision.SCHEMA + coding.SCHEMA + """
@@ -33,6 +35,7 @@ CREATE TABLE IF NOT EXISTS run_engines (run TEXT PRIMARY KEY, engine TEXT);
 CREATE TABLE IF NOT EXISTS run_routes (
   run TEXT PRIMARY KEY, stage TEXT, requested TEXT, thread TEXT
 );
+CREATE TABLE IF NOT EXISTS run_resolutions (run TEXT PRIMARY KEY, details TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_controls (run TEXT PRIMARY KEY, extra INTEGER, stop INTEGER);
 CREATE TABLE IF NOT EXISTS event_timeouts (seq INTEGER PRIMARY KEY, policy TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage_counts (seq INTEGER PRIMARY KEY, counts TEXT NOT NULL);
@@ -103,13 +106,17 @@ def timeout_policy(data):
 
 
 def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None, timeout=None, *,
-           internal=None, project=None, phase=None, failure_code=None, require_plan=False):
+           internal=None, project=None, phase=None, failure_code=None, require_plan=False, resolution=None):
     with db:
         event = db.execute("INSERT INTO events(task,work,run,kind,tool) VALUES(?,?,?,?,?)",
                    (*key, kind, tool))
         if kind == "start":
-            decision.record_run(db, *key, author=internal.get("author") if internal else None,
-                                require_plan=require_plan)
+            work = decision.record_run(db, *key, author=internal.get("author") if internal else None,
+                                       require_plan=require_plan)
+            if resolution:
+                if work:
+                    routing.check_plan(work, resolution)
+                db.execute("INSERT INTO run_resolutions VALUES(?,?)", (key[2], json.dumps(resolution)))
             if project:
                 db.execute("INSERT OR IGNORE INTO task_projects VALUES(?,?)", (key[0], project))
         if phase or failure_code:
@@ -158,8 +165,12 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
     usage = None
     timeout = None
     try:
+        resolution = None
+        if require_plan or internal:
+            command, resolution = routing.preflight(command, policy_path(path))
         db = connect(path)
-        append(db, key, "start", internal=internal, project=project, require_plan=require_plan)
+        append(db, key, "start", internal=internal, project=project, require_plan=require_plan,
+               resolution=resolution)
         if codex:
             with db:
                 db.execute("INSERT INTO run_engines VALUES(?,?)", (run, "Codex"))
@@ -237,6 +248,12 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
                             if engine in ("claude", "codex"):
                                 db.execute("INSERT OR REPLACE INTO run_engines VALUES(?,?)",
                                            (run, routing.ENGINES[engine]))
+                            observed = data.get("model")
+                            if (resolution and engine == "agy" and event == "init"
+                                    and isinstance(observed, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", observed)):
+                                resolution["observed"] = observed
+                                db.execute("UPDATE run_resolutions SET details=? WHERE run=?",
+                                           (json.dumps(resolution), run))
                             # Thread IDs are opaque. Do not persist raw CLI messages or paths.
                             fields = [data.get(k) for k in ("stage", "requested_model", "thread_id")]
                             labels = [v if isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", v)
@@ -396,6 +413,8 @@ def history(db):
         if model:
             event["selected_model"] = model
         runs[run]["events"].append(event)
+    for run,details in db.execute("SELECT run,details FROM run_resolutions"):
+        runs[run]["resolution"] = json.loads(details)
     for run,engine in db.execute("SELECT run,engine FROM run_engines"):
         runs[run]["engine"] = engine
     for run, stage, model, thread in db.execute("SELECT * FROM run_routes"):
@@ -443,7 +462,9 @@ def policy_path(path):
 
 def dashboard(db, runs):
     documents = [decision.view(db, row["task"]) for row in decision.summary(db)] if db else []
-    return dict(runs=runs, rankings=rankings(runs), strategy=strategy(db, runs),
+    name = db.execute("PRAGMA database_list").fetchone()[2] if db else None
+    snapshot = policy_snapshot(policy_path(Path(name)) if name else None)
+    return dict(runs=runs, rankings=rankings(runs), strategy=strategy(db, runs, snapshot),
                 documents=documents, analysis=worker.latest(db) if db else None)
 
 
@@ -455,14 +476,56 @@ def page(runs, live=False, db=None):
     vendor = UI / "vendor"
     vue = (vendor / "vue-3.5.46.js").read_text(encoding="utf-8")
     license_text = (vendor / "LICENSE").read_text(encoding="utf-8")
+    app = (UI / "canvas.js").read_text(encoding="utf-8")
+    editor = "\n".join((UI / name).read_text(encoding="utf-8") for name in ("policy-editor.js","model-editor.js"))
+    styles = "\n".join((UI / name).read_text(encoding="utf-8") for name in ("canvas.css", "policy-editor.css", "model-editor.css"))
     return (template.replace("__ICON__", icon)
             .replace("/* VUE */", f"/*{license_text}*/\n{vue}")
-            .replace("/* APP */", (UI / "canvas.js").read_text(encoding="utf-8"))
-            .replace("/* CSS */", (UI / "canvas.css").read_text(encoding="utf-8"))
+            .replace("/* APP */", app.replace("/* POLICY EDITOR */", editor))
+            .replace("/* CSS */", styles)
             .replace("__DATA__", payload))
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        if (self.path not in ("/policy", "/routes") or self.headers.get("Host") != host
+                or self.headers.get("Origin") != "http://" + host or self.headers.get("X-Board-Action") != "1"
+                or self.headers.get_content_type() != "application/json"):
+            self.send_error(403)
+            return
+        status = 200
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError("请求长度无效")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("请求格式无效")
+            if self.path == "/routes":
+                if set(body) != {"version", "routes"} or type(body["version"]) is not int:
+                    raise ValueError("模型策略字段无效")
+                path = policy_path(self.server.path).with_suffix(".routes.db")
+                policy = routing.routes(path)
+                if body["version"] != policy["version"]:
+                    raise RuntimeError("策略版本已变化，请刷新")
+                routing.save(path, policy, body["routes"])
+                result = routing.routes(path)
+            elif self.path == "/policy":
+                if set(body) not in ({"version", "profiles"}, {"version", "rollback"}):
+                    raise ValueError("策略字段无效")
+                result = update_policy(policy_path(self.server.path), body.pop("version"), **body)
+        except (ValueError, RuntimeError) as exc:
+            status, result = (409 if isinstance(exc, RuntimeError) else 400), {"error": str(exc)}
+        except (sqlite3.Error, OSError):
+            status, result = 503, {"error": "本机数据库不可用，请检查权限或稍后重试"}
+        payload = json.dumps(result).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):
         prompt = re.fullmatch(r"/prompt/([0-9a-f]{32})", self.path)
         if (self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}"
@@ -672,7 +735,7 @@ def main():
             print(page(history(db), db=db))
         elif args.action == "diagnose":
             try:
-                save_review(db, history(db), json.load(sys.stdin))
+                save_review(db, history(db), json.load(sys.stdin), policy_snapshot(policy_path(args.db)))
             except ValueError as exc:
                 parser.error(str(exc))
     finally:
@@ -680,6 +743,7 @@ def main():
     if args.action == "serve":
         with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
             server.path = args.db
+            threading.Thread(target=routing.sync, daemon=True).start()
             print(f"http://127.0.0.1:{server.server_port}/", flush=True)
             server.serve_forever()
 

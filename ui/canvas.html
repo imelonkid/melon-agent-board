@@ -117,23 +117,29 @@
 </template>
 <template v-if="screen==='policy'">
   <div class="line policyNav">
-    <div class="segments"><button v-for="(label,i) in ['当前策略','AI 诊断','变更记录']" :class="{selected:policyTab===i}" @click="policyTab=i">{{label}} <small v-if="i===1&&reviewItems.length">{{reviewItems.length}}</small></button></div>
+    <div class="segments"><button v-for="(label,i) in ['当前策略','AI 诊断','变更记录','超时设置']" :class="{selected:policyTab===i}" @click="policyTab=i">{{label}} <small v-if="i===1&&reviewItems.length">{{reviewItems.length}}</small></button></div>
     <small class="push">melon-board · {{strategy.version.slice(0,8)}}</small>
   </div>
+  <article v-show="policyTab===3" v-if="strategy.timeouts">
+    <policy-editor ref="timeoutEditor" :policy="strategy.timeouts" :live="live && !offline" @saved="strategy.timeouts=$event"></policy-editor>
+  </article>
+  <article v-show="policyTab===0" v-if="strategy.models">
+    <model-editor ref="modelEditor" :policy="strategy.models" :live="live && !offline" @saved="strategy.models=$event"></model-editor>
+  </article>
   <template v-if="policyTab===0">
     <p class="waiting" v-if="strategy.missing.length">无法读取 {{strategy.missing.join('、')}}，仅展示可核实的条目。</p>
-    <div class="line blockTitle"><icon name="tree"></icon>分工与模型选择<small class="push">内置策略 · 只读</small></div>
+    <div class="line blockTitle"><icon name="tree"></icon>分工与模型选择<small class="push">生效规则</small></div>
     <article class="routing">
       <div class="routeIntro">
-        <div><small>任务复杂度</small><b>简单 / 复杂</b><p>未识别到按难度分派的固定规则</p></div>
-        <div><small>执行模型</small><b>按阶段配置</b><p>默认审核模型 {{strategy.defaults.review}}</p></div>
-        <div><small>异常与接管</small><b>只读静默 {{strategy.idle.review}} 秒</b><p>停止后核对现场再决定是否接管</p></div>
+        <div><small>任务复杂度</small><b>简单 / 复杂</b><p>主控按能力、风险与交接成本分工</p></div>
+        <div><small>执行模型</small><b>按阶段配置</b><p>审核 {{strategy.models.routes.review}}</p></div>
+        <div><small>异常与接管</small><b>只读静默 {{strategy.timeouts.profiles.review.idle}} 分钟</b><p>停止后核对现场再决定是否接管</p></div>
       </div>
       <div class="ruleStrip"><span v-for="r in strategy.rules"><b>{{r.name}}</b>{{r.summary}}</span></div>
       <details class="sources">
         <summary>查看内置策略 · {{strategy.rules.length}} 条</summary>
         <div v-for="r in strategy.rules"><b>{{r.name}} · {{r.summary}}</b><p>{{r.quote}}</p></div>
-        <p class="note">展示内置默认值。已确认的本机覆盖和实际返回以运行证据为准。</p>
+        <p class="note">计划限定执行端或模型时，冲突将阻止派发。最终选择见执行记录。</p>
       </details>
     </article>
     <div class="line blockTitle"><icon name="layers"></icon>实际分工<small class="push">最近 {{recent.slice(0,5).length}} 项 · 点击查看任务</small></div>
@@ -164,9 +170,9 @@
     <p class="note">主控提交的分析仅供决策。任务或规则变化后需重新评估，不自动修改委派配置。</p>
   </template>
   <template v-if="policyTab===2">
-    <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由内置策略内容生成。</p>
+    <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由生效的模型、时限和内置规则生成。</p>
       <div class="revision" v-for="v in strategy.history"><time>{{v.at}} UTC</time><b>{{v.version.slice(0,8)}}</b>
-        <span>{{v.initial?'首次读取':[v.added.length?'新识别 '+v.added.join('、'):'',v.removed.length?'不再识别 '+v.removed.join('、'):''].filter(Boolean).join(' · ')||'来源文件变化，识别的条目名称未变'}}</span>
+        <span>{{v.initial?'首次读取':[v.added.length?'新识别 '+v.added.join('、'):'',v.removed.length?'不再识别 '+v.removed.join('、'):''].filter(Boolean).join(' · ')||'策略内容或版本变更'}}</span>
       </div>
       <p v-if="!strategy.history.length">暂无可核实的规则版本。</p>
     </article>
@@ -401,7 +407,14 @@
       <div class="details">
         <p v-if="node.original||node.retry">关联轮次 <button class="jumpRun" @click="pickRun(node.original||node.retry)">{{node.relation}} ›</button></p>
         <div v-if="current.takeover" class="run-reason"><b>主控已接管</b><div>{{current.takeover.reason}}</div></div>
-        <p v-if="current.route?.requested">请求模型 <b class="model-name">{{current.route.requested}}</b></p>
+        <template v-if="current.resolution">
+          <p v-if="current.resolution.plannedOwner">计划 <b>{{current.resolution.plannedOwner}} {{current.resolution.plannedModel}}</b></p>
+          <p>选择依据 <b>{{current.resolution.reason}} {{current.resolution.version!=null?'· v'+current.resolution.version:''}}</b></p>
+          <p>请求 <b class="model-name">{{current.resolution.engine}} / {{current.resolution.model||'默认'}}</b></p>
+          <p v-if="current.resolution.observed">通道回报 <b class="model-name">{{current.resolution.observed}}</b></p>
+          <small class="source">服务端实际路由未确认</small>
+        </template>
+        <p v-else-if="current.route?.requested">请求模型 <b class="model-name">{{current.route.requested}}</b></p>
         <p>已报告模型 <b class="model-name">{{model(current)}}</b></p>
         <small v-if="current.events.some(e=>e.selected_model)" class="source">来源为 执行端 CLI 选择，服务端实际路由未确认。</small>
         <p>执行结果<b>{{result(current)}}</b></p><p>主控验收<b>{{verdict(current)}}</b></p>

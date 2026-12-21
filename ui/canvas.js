@@ -117,7 +117,7 @@ function restorePage(){
       view:[0,1,2].includes(saved.view)?saved.view:0,
       chosen:saved.run===null?0:index<0?1:index+1,panel:saved.panel===true}
   }
-  if(saved.screen==='policy')return {screen:'policy',policyTab:[0,1,2].includes(saved.policyTab)?saved.policyTab:0}
+  if(saved.screen==='policy')return {screen:'policy',policyTab:[0,1,2,3].includes(saved.policyTab)?saved.policyTab:0}
   return ['home','history','analysis','documents'].includes(saved.screen)?{screen:saved.screen}:{}
 }
 const savedTheme=readSetting('localStorage',themeKey)
@@ -579,4 +579,5 @@ app.component('brand',{props:['engine'],template:`<svg width="23" height="23" vi
 <g v-else-if="engine==='Claude Code'" stroke="#d97750" stroke-width="3" stroke-linecap="round"><path d="M12 3v18M3 12h18M5 5l14 14M19 5L5 19"/></g>
 <g v-else-if="engine!=='Antigravity'" stroke="currentColor" fill="none" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="4"/><path d="M8 10v4m8-4v4"/></g>
 <g v-else fill="none"><path d="M2 19Q6 17 9 7T16 7Q19 16 22 19" stroke="#4a79eb" stroke-width="4"/><path d="M13 3Q17 6 18 13" stroke="#20b88b" stroke-width="3"/></g></svg>`})
+/* POLICY EDITOR */
 app.mount('#app')

@@ -119,6 +119,8 @@ def record_run(db, task, work, run, *, author=None, require_plan=False):
     elif work not in plans[version]["works"]:
         raise ValueError("分工未列入当前计划")
     db.execute("INSERT INTO task_run_links VALUES(?,?,?,?,?)", (run, task, work, version, author))
+    if author is None:
+        return plans[version]["works"][work]
 
 
 def summary(db):

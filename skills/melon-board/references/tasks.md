@@ -21,7 +21,7 @@ JSON
 python3 "$BOARD" task input example-01 docs
 ```
 
-input 返回该项的必要摘要。主控复核、裁剪后按角色补充获准的材料，显式执行 run。owner、scope、model 是主控登记的意图，不能代替实际执行参数、文件隔离或模型证据。direct 和 blocked 计划禁止派发。内置 run 必须先有计划，已有任务沿用当前计划，改派先更新计划。显式旧脚本和旧 code 命令保留兼容行为。
+input 返回该项的必要摘要。主控复核、裁剪后按角色补充获准的材料，显式执行 run。内置派发会核对 owner 中已识别的执行端名称或别名（Antigravity / agy、Claude Code / claude、Codex / codex）以及填写的 model 原始标识。与最终选择冲突会在启动前拒绝。自由文本负责人、scope 仍需主控核对，计划不能代替文件隔离或实际模型证据。direct 和 blocked 计划禁止派发。内置 run 必须先有计划，已有任务沿用当前计划，改派先更新计划。显式旧脚本和旧 code 命令保留兼容行为。
 
 ## 交接与验收
 

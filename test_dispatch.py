@@ -23,7 +23,8 @@ with (db.parent / "calls").open("a") as f:
 prompt = sys.stdin.read()
 stage = args[args.index("--stage")+1]
 patch = stage in ("small", "unit", "fix")
-print(json.dumps(dict(event="init", stage=stage, engine="claude" if patch else "agy")))
+print(json.dumps(dict(event="init", stage=stage, engine="claude" if patch else "agy",
+                      model=args[args.index("--model")+1] if "--model" in args else None)))
 if patch:
     answer = json.dumps(dict(edits=[dict(file="file.txt", old="before", new="after")]))
 elif "--require-read" in args and "change.json" in args:
@@ -93,6 +94,30 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(run["events"][-1]["kind"], "submitted")
         self.assertEqual(json.loads(result.stdout.splitlines()[-1])["response"], "sample input")
         self.assertFalse(self.connection.execute("SELECT 1 FROM run_prompts").fetchall())
+
+    def test_plan_binds_agent_and_model_before_invocation(self):
+        board.decision.update(self.connection, "bound", "plan", dict(
+            base=0, choice="delegate", goal="核对范围", reason="需要独立执行",
+            criteria={"check": "通过检查"}, works={"work": dict(owner="Antigravity", role="reviewer",
+                        model="gemini-4-neon-medium", criteria=["check"])}))
+        flags = ["run", "bound", "work", "--cwd", str(self.root), "--stage", "review"]
+        for override in ([], ["--engine", "claude", "--model", "qwen3.8-flash"]):
+            result = self.cli(*flags, *override)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("与计划不一致", result.stderr)
+        result = self.cli(*flags, "--model", "private/not-a-model")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("模型标识", result.stderr)
+        self.assertFalse((self.root/"calls").exists())
+        self.assertFalse(board.history(self.connection))
+        result = self.cli(*flags, "--model", "gemini-4-neon-medium")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = board.history(self.connection)
+        self.assertEqual(run["resolution"]["reason"], "显式模型")
+        self.assertEqual(run["resolution"]["plannedOwner"], "Antigravity")
+        self.assertEqual(run["resolution"]["role"], "reviewer")
+        self.assertEqual(run["resolution"]["plannedModel"], "gemini-4-neon-medium")
+        self.assertEqual(run["resolution"]["observed"], "gemini-4-neon-medium")
 
     def test_controlled_dispatch_and_legacy_code_share_review_and_test(self):
         for action, stage in [("run", "unit"), ("code", "small")]:
