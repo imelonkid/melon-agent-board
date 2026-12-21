@@ -117,7 +117,7 @@
 </template>
 <template v-if="screen==='policy'">
   <div class="line policyNav">
-    <div class="segments"><button v-for="(label,i) in ['当前策略','AI 诊断','变更记录','超时设置']" :class="{selected:policyTab===i}" @click="policyTab=i">{{label}} <small v-if="i===1&&reviewItems.length">{{reviewItems.length}}</small></button></div>
+    <div class="segments"><button v-for="(label,i) in ['当前策略','AI 诊断','变更记录','超时设置']" :class="{selected:policyTab===i}" @click="policyTab=i">{{label}} <small v-if="i===1&&(reviewItems.length||drafts.length)">{{reviewItems.length+drafts.length}}</small></button></div>
     <small class="push">melon-board · {{strategy.version.slice(0,8)}}</small>
   </div>
   <article v-show="policyTab===3" v-if="strategy.timeouts">
@@ -155,45 +155,67 @@
     <div class="line blockTitle"><icon name="spark"></icon>AI 诊断摘要<button class="push" @click="policyTab=1">查看诊断　›</button></div>
     <article class="rule"><button class="insight" v-for="(item,i) in reviewItems" @click="policyTab=1;finding=i"><span class="mark"></span>{{item.title}}<small class="push">{{item.tasks.length}} 个任务　›</small></button><p v-if="!reviewItems.length">{{reviewStatus}}</p></article>
   </template>
-  <template v-if="policyTab===1">
-    <div class="line blockTitle"><icon name="pulse"></icon>诊断依据<small class="push">全部 {{summaries.length}} 个任务</small></div>
-    <article class="rule evidenceStats">
-      <div v-for="v in evidenceStats"><small>{{v[0]}}</small><strong>{{v[1]}} / {{v[2]}}</strong></div>
-    </article>
-    <div class="line blockTitle"><icon name="tree"></icon>策略草稿<small class="push">本地计算 · {{drafts.length}} 项</small></div>
-    <article class="rule" v-if="!drafts.length">
-      <p>{{analysis?.stale?'证据已更新，请刷新本地分析。':'当前没有与已生效配置相匹配的调整建议。'}}</p>
-      <small>在相同任务类型、阶段、角色和能力下比较，每个模型至少需要 3 个独立任务。</small>
-    </article>
-    <article class="rule finding" v-for="d in drafts">
-      <b>{{draftLabel(d)}}</b>
-      <p>{{d.reason}}</p>
-      <div class="action" v-if="d.stage">依据来自 {{d.category}} · {{d.role}} / {{d.capability}}。保存后将影响该阶段的全部默认委派。</div>
-      <div class="action" v-else>共享档位影响 {{d.stages.join('、')}}，以及显式指定此档位的其他阶段。</div>
-      <button v-if="live" class="box" :disabled="applying||offline" @click="applyDraft(d)">确认并保存新版本</button>
-      <p v-else>离线快照仅供查看</p>
-    </article>
-    <p role="status" v-if="draftMessage">{{draftMessage}}</p>
-    <article class="rule">
-      <details class="sources"><summary>诊断记录 · {{strategy.optimization?.history.length||0}}</summary>
-        <div v-for="h in strategy.optimization?.history">
-          <b>{{h.source}}</b><small>{{h.at}} UTC · {{h.stale?'历史记录，仅供查看':'当前证据'}}</small>
+  <section v-if="policyTab===1" class="diagnosis" aria-label="AI 诊断">
+    <div class="diagnosis-head">
+      <small>本地分析　·　{{summaries.length}} 个任务　/　{{rows.length}} 轮委派</small>
+      <h2>{{diagnosisTitle}}</h2>
+      <p v-if="analysis?.stale">执行记录已更新，重新分析后才能使用策略草稿。</p>
+      <p v-else-if="drafts.length">展开查看调整依据和影响范围。确认后才会生成新的策略版本。</p>
+      <p v-else-if="reviewItems.length">主控已提交复核意见，可展开查看依据和关联任务。</p>
+      <p v-else-if="!rows.length">完成首次委派并记录验收结果后，可在这里查看分析。</p>
+      <p v-else-if="!analysis?.report">尚未生成本地分析。请先运行 <code>board.py analyze --refresh</code>。</p>
+      <p v-else>已评分 {{summaries.filter(gradedTask).length}} 个任务，{{stageCount}} 轮记录了执行阶段。{{analysis.report.suggestions.length?'已有模型对照，暂无适用于当前配置的调整。':'暂无符合条件的模型对照或时限调整。'}}</p>
+      <p role="status" v-if="draftMessage">{{draftMessage}}</p>
+    </div>
+    <details v-for="d in drafts" :key="JSON.stringify(d)" class="diagnosis-row recommendation">
+      <summary><span>{{draftLabel(d)}}</span><small>{{d.stage?'模型调整':'时限调整'}}</small></summary>
+      <div class="diagnosis-body">
+        <p>{{d.reason}}</p>
+        <p v-if="d.stage">依据来自 {{d.category}} · {{d.role}} / {{d.capability}}。保存后将影响该阶段的全部默认委派。</p>
+        <p v-else>共享档位影响 {{d.stages.join('、')}}，以及显式指定此档位的其他阶段。</p>
+        <button v-if="live" class="solid" :disabled="applying||offline" @click="applyDraft(d)">确认并保存新版本</button>
+        <small v-else>离线快照仅供查看</small>
+      </div>
+    </details>
+    <details v-for="(item,i) in reviewItems" :key="strategy.review.at+i" :open="finding===i" class="diagnosis-row recommendation">
+      <summary><span>{{item.title}}</span><small>主控建议</small></summary>
+      <div class="diagnosis-body">
+        <b>{{item.action}}</b><p>{{item.reason}}</p>
+        <div class="line refs"><small>任务依据</small><button class="box" v-for="t in item.tasks" @click="openTask(t)">{{t}}　›</button></div>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>诊断依据</span><small>{{stageCount}} / {{rows.length}} 轮有阶段记录</small></summary>
+      <div class="diagnosis-body">
+        <dl class="diagnosis-stats">
+          <div v-for="v in evidenceStats"><dt>{{v[0]}}</dt><dd>{{v[1]}} / {{v[2]}}</dd></div>
+        </dl>
+        <p>模型比较要求任务类型、阶段、角色和能力一致，每个候选至少有 {{strategy.threshold}} 个独立任务。缺少执行阶段的轮次只计入统计。</p>
+        <p>同一时限配置至少有 3 个任务，其中至少 2 个超时且占比达到 30%，才考虑调整。人工加时和停止不参与建议。</p>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>诊断记录</span><small>{{diagnosisHistory.length}} 次</small></summary>
+      <div class="diagnosis-body">
+        <p v-if="!diagnosisHistory.length">还没有诊断记录。</p>
+        <details v-for="h in diagnosisHistory" class="diagnosis-entry">
+          <summary><span>{{h.source}}　{{h.at}} UTC</span><small>{{h.stale?'历史记录，仅供查看':'当前证据'}}</small></summary>
           <p v-if="h.reason">{{h.reason}}</p>
-          <p v-for="v in h.items">{{v.title}} · {{v.reason}} · {{v.action}}</p>
+          <div v-for="v in h.items"><b>{{v.title}}</b><p>{{v.reason}}</p><p>{{v.action}}</p></div>
           <p v-for="v in h.changes">{{draftLabel(v)}}</p>
-        </div>
-      </details>
-      <p>可选模型诊断使用千问订阅。仅在授权后执行 <code>board.py diagnose --model qwen3.8-flash</code>，发送匿名对照统计，不发送任务名或原文。</p>
-    </article>
-    <div class="line blockTitle"><icon name="spark"></icon>主控建议<small class="push" v-if="strategy.review">{{strategy.review.at}} UTC</small></div>
-    <article class="rule" v-if="!reviewItems.length"><p>{{reviewStatus}}</p><p>请主控根据最新快照复核并用 board.py diagnose 写入建议。</p></article>
-    <article class="rule finding" v-for="(item,i) in reviewItems" :class="{focused:finding===i}">
-      <b>{{item.title}}</b><p>{{item.reason}}</p>
-      <div class="action"><b>建议</b>{{item.action}}</div>
-      <div class="line refs"><small>任务依据</small><button class="box" v-for="t in item.tasks" @click="openTask(t)">{{t}}　›</button></div>
-    </article>
-    <p class="note">主控提交的分析仅供决策。任务或规则变化后需重新评估，不自动修改委派配置。</p>
-  </template>
+        </details>
+      </div>
+    </details>
+    <details class="diagnosis-row">
+      <summary><span>如何更新诊断</span><small>本地分析与可选模型复核</small></summary>
+      <div class="diagnosis-body">
+        <p>使用当前看板对应的数据库。自定义库请在子命令前加 <code>--db 路径</code>。</p>
+        <p>本地重算　<code>python3 board.py analyze --refresh</code>，不调用模型。</p>
+        <p>主控复核　<code>python3 board.py diagnose</code>，按最新证据提交建议。</p>
+        <p>模型复核　<code>python3 board.py diagnose --model qwen3.8-flash</code>，仅在授权后使用千问订阅，发送匿名对照统计。</p>
+      </div>
+    </details>
+  </section>
   <template v-if="policyTab===2">
     <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由生效的模型、时限和内置规则生成。</p>
       <div class="revision" v-for="v in strategy.history"><time>{{v.at}} UTC</time><b>{{v.version.slice(0,8)}}</b>
@@ -434,7 +456,8 @@
     <h2 :title="chosen?runs[chosen-1].work:task">{{node.name}}</h2>
     <template v-if="chosen&&current">
       <div class="rounds"><button v-for="r in siblings" :key="r.run" :class="{on:r.run===current.run}" @click="pickRun(r)">R{{ordinal(r)}}</button></div>
-      <run-prompt v-if="live" :key="current.run" :run="current.run"></run-prompt>
+      <run-prompt v-if="live" :key="current.run" :run="current.run" :brief="currentBrief"
+        :restricted="current.engine==='Codex'||!!current.audit||!!current.reviews"></run-prompt>
       <small v-else class="source">离线快照不含委派提示词</small>
       <div class="details">
         <p v-if="node.original||node.retry">关联轮次 <button class="jumpRun" @click="pickRun(node.original||node.retry)">{{node.relation}} ›</button></p>

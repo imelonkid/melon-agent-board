@@ -227,6 +227,43 @@ test('prompt reads are on demand, scoped to one run and retryable',async()=>{
   assert.deepEqual(calls,['/prompt/a','/prompt/a','/prompt/b'])
 })
 
+test('prompt context follows the linked version, including historical handoffs, never a sibling',()=>{
+  const v=board([row('a','contract',1,'submitted','accepted'),row('b','contract',4,'failed')])
+  const plan=version=>({version,goal:'目标'+version,criteria:{check:'审查'+version},
+    works:{contract:{criteria:['check'],scope:'接口'}}})
+  const doc={task:'test',runs:[],decisions:[plan(1),plan(2)],missing:[],
+    handoffs:[{run:'a',work:'contract',version:1,source:'historical',summary:'已核对',stale:true}]}
+  v.documents=[doc]
+  assert.equal(v.currentBrief.goal,'目标1')
+  assert.equal(v.currentBrief.summary,'已核对')
+  assert.equal(v.currentBrief.criteria[0],'审查1')
+  assert.equal(v.currentBrief.stale,true)
+  v.chosen=2
+  assert.equal(v.currentBrief,null)
+  doc.runs.push({run:'b',work:'contract',version:2})
+  assert.equal(v.currentBrief.goal,'目标2')
+  assert.equal(v.currentBrief.summary,undefined)
+  v.cursor=5
+  assert.equal(v.currentBrief,null)
+  v.cursor=null
+  doc.runs[0].author='a'
+  assert.equal(v.currentBrief,null)
+})
+
+test('diagnosis prioritizes current evidence and keeps history separate',()=>{
+  const v=board([row('a','work',1,'failed')])
+  v.strategy={optimization:{drafts:[],history:[{stale:true}]}}
+  v.analysis={report:{suggestions:[]},stale:false}
+  assert.equal(v.stageCount,0)
+  assert.equal(v.diagnosisTitle,'建议保持当前策略')
+  assert.equal(v.diagnosisHistory.length,1)
+  v.strategy.optimization.drafts.push({profile:'review'})
+  assert.equal(v.diagnosisTitle,'有 1 项建议待复核')
+  v.analysis.stale=true
+  assert.equal(v.diagnosisTitle,'等待重新分析')
+  assert.equal(v.drafts.length,0)
+})
+
 test('lead panel only totals agent usage visible at replay time',()=>{
   const r=row('a','开发',1,'init','submitted','accepted')
   r.events[2].usage={total_tokens:1200}

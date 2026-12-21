@@ -185,6 +185,31 @@ const app=Vue.createApp({
     drafts(){return this.analysis?.stale?[]:this.strategy.optimization?.drafts||[]},
     reviewItems(){return this.strategy.review?.items||[]},
     reviewStatus(){return this.strategy.stale?'规则或任务已更新，旧诊断已失效。':'暂无主控诊断。'},
+    stageCount(){return this.rows.filter(r=>r.route?.stage).length},
+    diagnosisHistory(){return this.strategy.optimization?.history||[]},
+    diagnosisTitle(){
+      if(this.analysis?.stale)return '等待重新分析'
+      const count=this.drafts.length+this.reviewItems.length
+      if(count)return '有 '+count+' 项建议待复核'
+      if(!this.rows.length||!this.analysis?.report)return '等待分析数据'
+      return '建议保持当前策略'
+    },
+    currentBrief(){
+      const run=this.current
+      if(!run||this.cursor!==null)return null
+      const doc=this.documents.find(d=>d.task===run.task)
+      if(!doc)return null
+      const link=doc.runs.find(r=>r.run===run.run)
+      const handoff=doc.handoffs.findLast(h=>h.run===run.run&&h.work===run.work)
+      // Historical runs can predate the plan. Only trust an explicit handoff for this run.
+      const version=link?.version??handoff?.version
+      const plan=doc.decisions.find(p=>p.version===version)
+      const work=plan?.works[run.work]
+      if(!work||link?.author)return null
+      return {version,goal:plan.goal,scope:work.scope,constraints:plan.constraints,
+        criteria:work.criteria.map(k=>plan.criteria[k]),summary:handoff?.summary,
+        historical:!link,stale:link?.stale||handoff?.stale}
+    },
     evidenceStats(){
       const tasks=this.summaries, n=tasks.length
       return [['已评分任务',tasks.filter(graded).length,n],
@@ -586,7 +611,7 @@ function promptSections(body){
   return sections
 }
 app.component('run-prompt',{
-  props:['run'],
+  props:['run','brief','restricted'],
   data:()=>({body:undefined,loading:false,error:false,raw:false}),
   computed:{sections(){return promptSections(this.body)} },
   methods:{
@@ -609,7 +634,19 @@ app.component('run-prompt',{
     <summary>委派提示词 <small v-if="body">{{Array.from(body.trim()).length}} 字符</small></summary>
     <small v-if="error" role="alert">读取失败，收起后重新展开可重试</small>
     <small v-else-if="loading">正在读取…</small>
-    <small v-else-if="body===null">此轮未留存提示词</small>
+    <template v-else-if="body===null||body===''">
+      <div v-if="brief" class="prompt-text prompt-brief">
+        <small>{{brief.historical?'历史交接':'委派计划'}} v{{brief.version}}{{brief.stale?' · 已过期':''}} · 原文未留存</small>
+        <div class="prompt-part"><strong>任务目标</strong><p>{{brief.goal}}</p></div>
+        <div v-if="brief.scope" class="prompt-part"><strong>工作范围</strong><p>{{brief.scope}}</p></div>
+        <div class="prompt-part"><strong>验收要求</strong><p v-for="criterion in brief.criteria">{{criterion}}</p></div>
+        <div v-if="brief.constraints" class="prompt-part"><strong>约束</strong><p>{{brief.constraints}}</p></div>
+        <div v-if="brief.summary" class="prompt-part"><strong>交接摘要</strong><p>{{brief.summary}}</p></div>
+      </div>
+      <small v-else>本轮没有留存原文，也没有关联的分工说明。</small>
+      <small v-if="restricted">此通道禁止保存输入原文。</small>
+      <small v-else>后续普通委派可在任务名前加 <code>--save-prompt</code>，仅保存允许在本机明文留存的内容。</small>
+    </template>
     <template v-else-if="body">
       <div class="segments prompt-mode" role="group" aria-label="提示词显示方式">
         <button :class="{selected:!raw}" :aria-pressed="!raw" @click="raw=false">易读</button>
