@@ -54,6 +54,8 @@ python3 board.py snapshot > data/snapshot.html
 
 快照包含库内所有任务的别名、运行 ID、时间戳、用量和评估文本，仅供本地查看。页面内嵌 Vue 3.5.46 和 MIT 声明，无需 CDN。默认数据存放在 data/events.db。别名请避免敏感信息。只记录显式接入的运行，完整边界见[事件协议](docs/EVENTS.md)。离线测试运行 `bash scripts/ci-test.sh`，不需要 agy。
 
+切换工作树后找不到历史时，可用 `python3 merge_history.py --source local=data/events.db` 在内存中预演并核对记录数。合并多个来源、显式选择固定库路径及回退步骤见[本机历史迁移](docs/MERGE_HISTORY.md)。
+
 ## 一次并行检查
 
 假设你让主控同时检查文档、安装范围和卸载说明。24 秒后，任务页可能呈现以下状态（模拟数据）。
