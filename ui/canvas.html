@@ -79,30 +79,61 @@
     <article class="decision">
       <div class="line blockTitle"><icon name="tree"></icon>当前代理策略<button class="push" @click="go('policy')">查看依据　›</button></div>
       <div class="line pitch"><b>委派规则</b><span class="push tag quiet">{{strategy.rules.length}} 条已识别</span></div>
-      <p class="note">{{strategy.missing.length?'规则来源不完整，请检查本机 Skill。':strategy.cliDefault?'委派脚本沿用 CLI 模型选择。':'未确认默认模型。'}}</p>
+      <p class="note">内置阶段策略 · 具体执行以轮次证据为准</p>
       <button class="insight" @click="go('policy');policyTab=1"><icon name="spark"></icon>{{reviewItems[0]?.title||'查看诊断数据'}}　›</button>
     </article>
   </div>
 </template>
+<template v-if="screen==='documents'">
+  <p v-if="!documents.length" class="waiting">通过 board.py task plan 登记目标和分工后，在此查看交接记录。</p>
+  <article class="taskDoc" v-for="doc in documents" :key="doc.task">
+    <div class="line">
+      <span class="tag">{{({hybrid:'混合执行',delegate:'委派',direct:'主控直做',blocked:'受阻'})[doc.mode]}}</span>
+      <small>{{doc.task}} · v{{doc.revision}}</small>
+      <span class="push">{{doc.closed?'已结项':'未结项'}}</span>
+    </div>
+    <h2>{{doc.plan.goal}}</h2>
+    <p>{{doc.plan.reason}}</p>
+    <details class="sources">
+      <summary>决策历史与验收项 · {{doc.decisions.length}} 版</summary>
+      <div v-for="d in doc.decisions">
+        <b>v{{d.version}} · {{d.reason}}</b>　<small>{{d.at}} UTC</small>
+        <p v-if="d.constraints">{{d.constraints}}</p>
+        <p v-for="(text,id) in d.criteria">{{id}} · {{text}}</p>
+      </div>
+    </details>
+    <section v-for="(work,id) in doc.plan.works" :key="id">
+      <b>{{id}} <small>　{{work.owner}}{{work.model?' · '+work.model:''}}</small></b>
+      <p v-if="!doc.handoffs.some(h=>h.work===id&&!h.stale)" class="muted">等待当前版本交接</p>
+      <div v-for="h in doc.handoffs.filter(h=>h.work===id)">
+        <p><span v-if="h.stale" class="tag">已过期</span> {{h.summary}}</p>
+        <small>{{({historical:'历史记录',native:'原生代理',lead:'主控',board:'看板'})[h.source]}} · v{{h.version}} · {{h.evidence}}</small>
+        <p v-if="h.next">下一步　{{h.next}}</p>
+      </div>
+    </section>
+    <p v-if="doc.closed"><b>主控结项　</b>{{doc.closure.summary}} · {{doc.closure.evidence}}</p>
+    <button v-if="tasks.includes(doc.task)" class="box" @click="openTask(doc.task)">查看实际执行路径　›</button>
+  </article>
+</template>
 <template v-if="screen==='policy'">
   <div class="line policyNav">
     <div class="segments"><button v-for="(label,i) in ['当前策略','AI 诊断','变更记录']" :class="{selected:policyTab===i}" @click="policyTab=i">{{label}} <small v-if="i===1&&reviewItems.length">{{reviewItems.length}}</small></button></div>
-    <small class="push">antigravity-delegate · {{strategy.version.slice(0,8)}}</small>
+    <small class="push">melon-board · {{strategy.version.slice(0,8)}}</small>
   </div>
   <template v-if="policyTab===0">
     <p class="waiting" v-if="strategy.missing.length">无法读取 {{strategy.missing.join('、')}}，仅展示可核实的条目。</p>
-    <div class="line blockTitle"><icon name="tree"></icon>分工与模型选择<small class="push">本机 Skill · 只读</small></div>
+    <div class="line blockTitle"><icon name="tree"></icon>分工与模型选择<small class="push">内置策略 · 只读</small></div>
     <article class="routing">
       <div class="routeIntro">
         <div><small>任务复杂度</small><b>简单 / 复杂</b><p>未识别到按难度分派的固定规则</p></div>
-        <div><small>执行模型</small><b>{{strategy.cliDefault?'沿用 Antigravity CLI':'未确认'}}</b><p>{{strategy.cliDefault?'委派脚本未指定模型，实际选择见下表':'请核对本机委派脚本'}}</p></div>
-        <div><small>异常与接管</small><b>{{strategy.timeout?'默认 '+strategy.timeout+' 秒超时':'超时未确认'}}</b><p>未识别到固定返工次数或自动接管条件</p></div>
+        <div><small>执行模型</small><b>按阶段配置</b><p>默认审核模型 {{strategy.defaults.review}}</p></div>
+        <div><small>异常与接管</small><b>只读静默 {{strategy.idle.review}} 秒</b><p>停止后核对现场再决定是否接管</p></div>
       </div>
       <div class="ruleStrip"><span v-for="r in strategy.rules"><b>{{r.name}}</b>{{r.summary}}</span></div>
       <details class="sources">
-        <summary>查看委派规则原文 · {{strategy.rules.length}} 条</summary>
-        <div v-for="r in strategy.rules"><b>{{r.name}} · {{r.summary}}</b><small>SKILL.md L{{r.line}}</small><p>{{r.quote}}</p></div>
-        <p class="note">仅列出匹配到的规则。超时与模型参数来自 scripts/delegate.py。未识别的内容请核对源文件。</p>
+        <summary>查看内置策略 · {{strategy.rules.length}} 条</summary>
+        <div v-for="r in strategy.rules"><b>{{r.name}} · {{r.summary}}</b><p>{{r.quote}}</p></div>
+        <p class="note">展示内置默认值。已确认的本机覆盖和实际返回以运行证据为准。</p>
       </details>
     </article>
     <div class="line blockTitle"><icon name="layers"></icon>实际分工<small class="push">最近 {{recent.slice(0,5).length}} 项 · 点击查看任务</small></div>
@@ -133,7 +164,7 @@
     <p class="note">主控提交的分析仅供决策。任务或规则变化后需重新评估，不自动修改委派配置。</p>
   </template>
   <template v-if="policyTab===2">
-    <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由 Skill 和脚本内容生成。</p>
+    <article class="rule"><b>本机规则变更</b><p>从看板首次读取开始记录。时间为发现变更的时间，版本由内置策略内容生成。</p>
       <div class="revision" v-for="v in strategy.history"><time>{{v.at}} UTC</time><b>{{v.version.slice(0,8)}}</b>
         <span>{{v.initial?'首次读取':[v.added.length?'新识别 '+v.added.join('、'):'',v.removed.length?'不再识别 '+v.removed.join('、'):''].filter(Boolean).join(' · ')||'来源文件变化，识别的条目名称未变'}}</span>
       </div>
@@ -142,6 +173,15 @@
   </template>
 </template>
 <template v-if="screen==='analysis'">
+  <article v-if="analysis?.report" class="taskDoc">
+    <div class="line"><b>本地分析 · 全部已登记任务</b><small class="push">{{analysis.stale?'数据已变化，等待重算':analysis.updated+' UTC'}}</small></div>
+    <p>主控直做 {{analysis.report.choices.direct||0}}　委派 {{analysis.report.choices.delegate||0}}　混合 {{analysis.report.choices.hybrid||0}}　受阻 {{analysis.report.choices.blocked||0}}　已结项 {{analysis.report.closed}}</p>
+    <p v-for="(row,engine) in analysis.report.engines">{{engine}}　{{row.rounds}} 轮 · 验收 {{row.accepted||0}} · 失败 {{row.failed||0}} · 超时 {{row.timeouts}}</p>
+    <template v-if="!analysis.stale">
+      <small v-if="!analysis.report.suggestions.length">尚无足够的同类对照证据支持调整策略。</small>
+      <p v-for="s in analysis.report.suggestions">{{s.category}} / {{s.stage}} · 建议复核 {{s.candidate.agent}} / {{s.candidate.model}}（{{s.candidate.samples}} 项，平均 {{s.candidate.score}}）与 {{s.comparison.agent}} / {{s.comparison.model}}（{{s.comparison.samples}} 项，平均 {{s.comparison.score}}）。</p>
+    </template>
+  </article>
   <div class="line blockTitle"><icon name="pulse"></icon>交付与效率<small class="push">已评分 {{graded.length}} / {{recent.length}}</small></div>
   <div class="metrics">
     <article class="metric" v-for="m in [metrics[0],passMetric,metrics[1],metrics[3]]"><b>{{m[0]}}</b><strong>{{m[1]}}</strong><small>{{m[2]}}</small></article>
@@ -153,20 +193,20 @@
       <div><small>GPT 节约率</small><strong :title="usageSummary.gptSaved!=null?'基线 '+exactNum(usageSummary.gptBase)+' token · GPT 主控 '+exactNum(usageSummary.gptUsed)+' token':undefined">{{rateText(usageSummary.gptSaved)}}</strong><small>{{usageSummary.gptComparable?usageSummary.gptComparable+' / '+usageSummary.tasks+' 任务可比':'缺少基线或主控用量'}}</small></div>
       <div><small>总体用量</small><strong :title="exactTitle(usageSummary.totalTokens)">{{num(usageSummary.totalTokens)}}</strong><small>{{usageSummary.totalKnown}} / {{usageSummary.tasks}} 任务完整</small></div>
       <div><small>总体节约率</small><strong :title="usageSummary.totalSaved!=null?'基线 '+exactNum(usageSummary.totalBase)+' token · 总体 '+exactNum(usageSummary.totalUsed)+' token':undefined">{{rateText(usageSummary.totalSaved)}}</strong><small>{{usageSummary.totalComparable?usageSummary.totalComparable+' / '+usageSummary.tasks+' 任务可比':'缺少完整用量或基线'}}</small></div>
-      <div><small>AGY 委派用量</small><strong :title="exactTitle(usageSummary.agyTokens)">{{num(usageSummary.agyTokens)}}</strong><small>{{usageSummary.agyKnown}} / {{usageSummary.runs}} 轮已报</small></div>
+      <div><small>委派用量</small><strong :title="exactTitle(usageSummary.agyTokens)">{{num(usageSummary.agyTokens)}}</strong><small>{{usageSummary.agyKnown}} / {{usageSummary.runs}} 轮已报</small></div>
     </div>
     <div class="coverageRow">
       <div class="line coverageLabel">GPT 主控覆盖 <b>{{pctInt(usageSummary.leadKnown,usageSummary.tasks)}}</b><div class="progress"><span :style="{width:usageSummary.leadCoverage*100+'%'}"></span></div></div>
       <div class="line coverageLabel">总体完整覆盖 <b>{{pctInt(usageSummary.totalKnown,usageSummary.tasks)}}</b><div class="progress"><span :style="{width:usageSummary.totalCoverage*100+'%'}"></span></div></div>
-      <div class="line coverageLabel">AGY 轮次覆盖 <b>{{pctInt(usageSummary.agyKnown,usageSummary.runs)}}</b><div class="progress"><span :style="{width:usageSummary.agyCoverage*100+'%'}"></span></div></div>
+      <div class="line coverageLabel">执行端轮次覆盖 <b>{{pctInt(usageSummary.agyKnown,usageSummary.runs)}}</b><div class="progress"><span :style="{width:usageSummary.agyCoverage*100+'%'}"></span></div></div>
     </div>
     <div class="agyDetail">
-      <div v-for="item in usageStats.slice(1)"><small>AGY {{item[0]}}</small><b :title="exactTitle(item[1])">{{num(item[1])}}</b><small>{{item[2]}}/{{recentRuns.length}} 轮</small></div>
+      <div v-for="item in usageStats.slice(1)"><small>执行端 {{item[0]}}</small><b :title="exactTitle(item[1])">{{num(item[1])}}</b><small>{{item[2]}}/{{recentRuns.length}} 轮</small></div>
     </div>
-    <small>仅统计已上报项，缺失不按 0 计入且不推断费用。GPT 节约率需非零基线与主控用量。总体用量与总体节约率需主控与全部 AGY 轮次完整。AGY 总量取 CLI 汇总，不叠加可能重复的思考与缓存。</small>
+    <small>仅统计已上报项，缺失不按 0 计入且不推断费用。GPT 节约率需非零基线与主控用量。总体用量与总体节约率需主控与全部 执行端轮次完整。执行端总量取 CLI 汇总，不叠加可能重复的思考与缓存。</small>
   </article>
   <article class="analysisPanel">
-    <div class="line blockTitle"><icon name="layers"></icon>分模型表现<small class="push">Antigravity · 本期记录</small></div>
+    <div class="line blockTitle"><icon name="layers"></icon>分模型表现<small class="push">各执行端 · 本期记录</small></div>
     <div class="hscroll">
       <div class="compare head"><span>CLI 模型</span><span>任务数</span><span>执行轮次</span><span>平均执行耗时</span><span>已报 Token</span><span>模型分</span></div>
       <button class="compare" v-for="r in models" @click="center();modelFilter=r.name;periodOnly=true"><span :title="r.name">{{r.name}}</span><span>{{r.tasks}}</span><span>{{r.count}}</span><span>{{r.avg}}</span><span :title="(r.tokens!=null?exactNum(r.tokens)+' token':'未上报')+' · '+r.known+'/'+r.count+' 轮已报'">{{num(r.tokens)}} <small>({{r.known}}/{{r.count}})</small></span><b>{{r.score}}　›</b></button>
@@ -176,13 +216,13 @@
   <div class="line blockTitle"><icon name="layers"></icon>按任务类型排名<small class="push">全部已评分任务 · 每组至少 {{strategy.threshold}} 项</small></div>
   <article v-for="group in policies" class="rule">
     <div class="line"><b>{{group.name}}</b><small>已评分 {{group.total}} 次</small><span class="tag push" :class="group.winner?'good':'waiting'">{{group.winner?'有可用建议':'保持主控选择'}}</span></div>
-    <p>{{group.winner?'当前建议 '+group.winner.agent+' · '+group.winner.model+'，合格组合中平均分最高。':'尚无合格组合，暂不建议更换模型。'}}</p>
+    <p>{{group.winner?'当前建议 '+group.winner.stage+' · '+group.winner.agent+' · '+group.winner.model+'，同阶段候选平均分较高。':'等待有效的同类对照报告，暂不建议更换模型。'}}</p>
     <div class="hscroll" v-if="group.options.length">
       <div class="policyGrid head"><span>执行者与模型</span><span>独立任务</span><span>平均分</span><span>采样进度</span><span>建议</span></div>
       <button v-for="r in group.options" class="policyGrid" @click="evidence(r)">
-        <span :title="r.agent+' · '+r.model">{{r.agent}} · {{r.model}}</span><b>{{r.samples}}</b><b>{{r.score}}</b>
+        <span :title="r.agent+' · '+r.model">{{r.stage||'阶段未知'}} · {{r.agent}} · {{r.model}}</span><b>{{r.samples}}</b><b>{{r.score}}</b>
         <span class="progress"><span :style="{width:Math.min(100,100*r.samples/strategy.threshold)+'%'}"></span></span>
-        <span>{{!r.eligible?'积累样本':firstChoice(r)?'优先':'备选'}}　›</span>
+        <span>{{!r.eligible?'积累样本':group.winner===r?'优先':'备选'}}　›</span>
       </button>
     </div>
     <button class="box" @click="center('已评分');category=group.name">查看同类任务　›</button>
@@ -224,7 +264,7 @@
 </div></div>
 <template v-else-if="active">
 <div class="tabs line"><button :class="{selected:!detail}" @click="tab(false)">执行概况</button><button :class="{selected:detail}" @click="tab(true)">执行详情</button>
-<small class="push"><span v-if="detail" class="task-date">{{stamp(first).slice(0,10)}}　·　Codex → Antigravity　·　</span>{{active.runs.length}} 轮委派　·　<span :title="exactTitle(active.leadTokens)">GPT {{num(active.leadTokens)}}</span>　·　<span :title="exactTitle(active.tokens)">AGY {{num(active.tokens)}}</span></small>
+<small class="push"><span v-if="detail" class="task-date">{{stamp(first).slice(0,10)}}　·　Codex 主控　·　</span>{{active.runs.length}} 轮委派　·　<span :title="exactTitle(active.leadTokens)">GPT {{num(active.leadTokens)}}</span>　·　<span :title="exactTitle(active.tokens)">执行端 {{num(active.tokens)}}</span></small>
 <div v-if="detail" class="stats"><div v-for="s in stats" :style="{color:s.color}"><i></i>{{s.label}} <b>{{s.count}}</b></div></div>
 </div>
 <div class="scroll" :key="task" v-if="!detail"><div class="wrap">
@@ -232,7 +272,7 @@
 <div class="metrics">
 <div class="metric"><div>任务评分</div><strong class="blue">{{report?.score??'—'}}</strong><small>{{report?'权重覆盖 '+report.coverage+'%':'等待主控评估'}}</small></div>
 <div class="metric"><div>任务跨度</div><strong>{{duration(active.elapsed)}}</strong><small>首个启动 → 最后记录</small></div>
-<div class="metric"><div>GPT 主控用量</div><strong :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</strong><small :title="exactTitle(active.totalTokens,' token（主控 + AGY）')">{{active.leadTokens!=null?'主控已上报':'主控未上报'}} · 总体 {{num(active.totalTokens)}}</small></div>
+<div class="metric"><div>GPT 主控用量</div><strong :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</strong><small :title="exactTitle(active.totalTokens,' token（主控 + 执行端）')">{{active.leadTokens!=null?'主控已上报':'主控未上报'}} · 总体 {{num(active.totalTokens)}}</small></div>
 <div class="metric"><div>GPT 节约率</div><strong :title="active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · GPT 主控 '+exactNum(active.leadTokens)+' token':undefined">{{rateText(active.gptSaved)}}</strong><small :title="active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':exactTitle(active.baselineTokens,' token（基线）')">总体节约 {{rateText(active.totalSaved)}} · {{active.baselineTokens!=null?'基线 '+num(active.baselineTokens):'缺少基线'}}</small></div>
 </div>
 <div class="pair">
@@ -246,16 +286,16 @@
 <div class="breakdown usageSummary">
   <div><small>GPT 主控用量</small><strong :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</strong><small>{{active.leadTokens!=null?'已上报 (1/1)':'未上报 (0/1)'}}</small></div>
   <div><small>GPT 节约率</small><strong :title="active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · GPT 主控 '+exactNum(active.leadTokens)+' token':undefined">{{rateText(active.gptSaved)}}</strong><small :title="exactTitle(active.baselineTokens,' token（基线）')">{{active.gptSaved!=null?'基线 '+num(active.baselineTokens):'缺少基线或主控用量'}}</small></div>
-  <div><small>总体用量</small><strong :title="exactTitle(active.totalTokens)">{{num(active.totalTokens)}}</strong><small>{{active.totalTokens!=null?'主控 + AGY 完整':'主控或 AGY 未报全'}}</small></div>
-  <div><small>总体节约率</small><strong :title="active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':undefined">{{rateText(active.totalSaved)}}</strong><small>{{active.totalSaved!=null?'主控 + AGY 合计':'缺少完整用量或基线'}}</small></div>
-  <div><small>AGY 委派用量</small><strong :title="exactTitle(active.tokens)">{{num(active.tokens)}}</strong><small>{{active.covered}} / {{runs.length}} 轮已报 ({{pctInt(active.covered,runs.length)}})</small></div>
+  <div><small>总体用量</small><strong :title="exactTitle(active.totalTokens)">{{num(active.totalTokens)}}</strong><small>{{active.totalTokens!=null?'主控 + 执行端 完整':'主控或 执行端 未报全'}}</small></div>
+  <div><small>总体节约率</small><strong :title="active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':undefined">{{rateText(active.totalSaved)}}</strong><small>{{active.totalSaved!=null?'主控 + 执行端 合计':'缺少完整用量或基线'}}</small></div>
+  <div><small>委派用量</small><strong :title="exactTitle(active.tokens)">{{num(active.tokens)}}</strong><small>{{active.covered}} / {{runs.length}} 轮已报 ({{pctInt(active.covered,runs.length)}})</small></div>
 </div>
 <div class="hscroll">
 <div class="use head"><span>Agent</span><span>分工</span><span>轮次</span><span>模型</span><span>输入</span><span>输出</span><span>思考</span><span>缓存读取</span><span>总量</span><span>本轮分</span></div>
 <div class="use"><b>Codex</b><span>主控</span><span>—</span><span>未上报</span><span v-for="k in 4">—</span><b :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</b><span>—</span></div>
-<button class="use" v-for="r in runs" @click="inspectRun(r)"><span>Antigravity</span><b :title="r.work">{{r.workTitle}}</b><span>R{{ordinal(r)}}</span>
+<button class="use" v-for="r in runs" @click="inspectRun(r)"><span>{{r.engine||'Antigravity'}}</span><b :title="r.work">{{r.workTitle}}</b><span>R{{ordinal(r)}}</span>
 <span :title="model(r)">{{model(r)}}</span><span v-for="k in tokens" :title="exactTitle(usage(r)?.[k[0]])">{{num(usage(r)?.[k[0]])}}</span><b class="blue">{{report?.scores[r.run]??'—'}}</b></button>
-</div><small>— 表示未上报，缺失不按 0 计入且不推断费用。思考与缓存可能已计入输入或输出，AGY 总量取 CLI 最终值。模型分为主控对本轮的评价。</small></article>
+</div><small>— 表示未上报，缺失不按 0 计入且不推断费用。思考与缓存可能已计入输入或输出，执行端总量取 CLI 最终值。模型分为主控对本轮的评价。</small></article>
 </div></div>
 <template v-else>
 <main>
@@ -280,7 +320,7 @@
         </svg>
         <button v-for="(n,k) in nodes" :key="n.id" :data-index="k" class="node" :class="{selected:panel&&chosen===k,ghost:n.state==='future'}"
           :style="{left:n.x+'px',top:n.y+'px'}" @click="$event.detail===0 && pick(k)">
-          <div class="line"><brand :root="!k"></brand><b>{{k?'Antigravity':'Codex'}}</b><span class="tag push" :style="{color:n.color}"><i></i>{{n.label}}</span></div>
+          <div class="line"><brand :root="!k"></brand><b>{{k?(runs[k-1].engine||'Antigravity'):'Codex'}}</b><span class="tag push" :style="{color:n.color}"><i></i>{{n.label}}</span></div>
           <h2 :title="k?runs[k-1].work:task">{{n.name}}</h2>
           <div v-if="k" class="model" :title="model(n.record)">模型 · {{model(n.record)}}</div>
           <div class="muted">{{n.note}}</div>
@@ -318,15 +358,16 @@
   </div>
   <aside v-if="panel&&node">
     <div class="line muted">节点详情<button class="push" title="关闭详情" @click="panel=false"><icon name="close"></icon></button></div>
-    <div class="line identity"><brand :root="!chosen"></brand><b>{{chosen?'Antigravity':'Codex'}}</b><span class="tag push" :style="{color:node.color}"><i></i>{{node.label}}</span></div>
+    <div class="line identity"><brand :root="!chosen"></brand><b>{{chosen?(runs[chosen-1].engine||'Antigravity'):'Codex'}}</b><span class="tag push" :style="{color:node.color}"><i></i>{{node.label}}</span></div>
     <h2 :title="chosen?runs[chosen-1].work:task">{{node.name}}</h2>
     <template v-if="chosen&&current">
       <div class="rounds"><button v-for="r in siblings" :key="r.run" :class="{on:r.run===current.run}" @click="pickRun(r)">R{{ordinal(r)}}</button></div>
       <run-prompt v-if="live" :key="current.run" :run="current.run"></run-prompt>
       <small v-else class="source">离线快照不含委派提示词</small>
       <div class="details">
-        <p>模型 <b class="model-name">{{model(current)}}</b></p>
-        <small v-if="current.events.some(e=>e.selected_model)" class="source">来源为 AGY CLI 选择，服务端实际路由未确认。</small>
+        <p v-if="current.route?.requested">请求模型 <b class="model-name">{{current.route.requested}}</b></p>
+        <p>已报告模型 <b class="model-name">{{model(current)}}</b></p>
+        <small v-if="current.events.some(e=>e.selected_model)" class="source">来源为 执行端 CLI 选择，服务端实际路由未确认。</small>
         <p>执行结果<b>{{result(current)}}</b></p><p>主控验收<b>{{verdict(current)}}</b></p>
         <div class="run-reason" v-if="current.events.at(-1).reason || ['failed','rejected'].includes(current.events.at(-1).kind)">
           <b>{{current.events.at(-1).kind==='failed'?'未完成原因':current.events.at(-1).kind==='rejected'?'验收未通过原因':'验收说明'}}</b>
@@ -342,7 +383,7 @@
       <p>GPT 节约率<b :title="cursor===null&&active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · GPT 主控 '+exactNum(active.leadTokens)+' token':undefined">{{cursor===null?rateText(active.gptSaved):'—'}}</b></p>
       <p>总体用量<b :title="exactTitle(cursor===null?active.totalTokens:null)">{{num(cursor===null?active.totalTokens:null)}}</b></p>
       <p>总体节约率<b :title="cursor===null&&active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':undefined">{{cursor===null?rateText(active.totalSaved):'—'}}</b></p>
-      <p>AGY 委派用量<b :title="exactTitle(visibleUsage.tokens)">{{num(visibleUsage.tokens)}} <small>({{visibleUsage.covered}}/{{visible.length}})</small></b></p>
+      <p>委派用量<b :title="exactTitle(visibleUsage.tokens)">{{num(visibleUsage.tokens)}} <small>({{visibleUsage.covered}}/{{visible.length}})</small></b></p>
       <small class="source">主控用量与节约率仅在结项时有独立记录才展示，缺失不按 0 计入。</small>
     </div>
     <p class="muted" v-else>此时尚无执行记录。</p>

@@ -65,11 +65,12 @@ def rankings(runs):
         report = reports.get(r["task"])
         model = next((e["selected_model"] for e in r["events"] if e.get("selected_model")), None)
         if report and model:
-            key = (report["category"], r.get("engine","Antigravity"), model)
+            stage = r.get("route", {}).get("stage")
+            key = (report["category"], stage, r.get("engine","Antigravity"), model)
             buckets[key][r["task"]].append(report["scores"][r["run"]])
     result = []
-    for (category, agent, model), tasks in buckets.items():
+    for (category, stage, agent, model), tasks in buckets.items():
         score = round(mean(mean(values) for values in tasks.values()), 1)
-        result.append(dict(category=category, agent=agent, model=model, score=score,
+        result.append(dict(category=category, stage=stage, agent=agent, model=model, score=score,
                            samples=len(tasks), eligible=len(tasks) >= MIN_TASKS))
-    return sorted(result, key=lambda x: (x["category"], not x["eligible"], -x["score"], x["model"]))
+    return sorted(result, key=lambda x: (x["category"], x["stage"] or "", not x["eligible"], -x["score"], x["model"]))

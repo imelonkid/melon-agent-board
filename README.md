@@ -2,13 +2,13 @@
 
 本地优先的多 Agent 委派看板。打开一个任务，看到谁在做什么、哪一步需要你介入，以及谁已经验收了结果。
 
-**阶段 · 本地接入实验**　已支持显式接入 Antigravity 委派脚本和按轮验收。只读画布可切换时间轴和列表，支持任务切换、分轮验收与事件回放。[产品提案](docs/PRODUCT.md)中的接管和跨节点依赖需要额外上报。
+**本地协作试点**　内置 Antigravity、Claude Code、Codex 只读子会话适配器，支持主控决策、版本化任务文档、交接、独立验收与本地异步分析。详见[架构提案与实施边界](docs/DELEGATION_ARCHITECTURE.md)。
 
 首页展示近期指标和按任务类型计算的模型建议。历史任务可进入执行概况与执行详情。概况按轮列出 token 与评分，详情包含画布和分层时间轴。主控结项时按[评分说明](docs/SCORING.md)提交评估，使用 `python3 board.py recommend` 查看建议。需要支持 usage 的委派脚本才能采集新轮次的用量。
 
 ## 在 Codex 中发现看板
 
-先把本仓库保留在可信的长期目录，安装 [antigravity-delegate](https://github.com/imelonkid/melon-skills/tree/main/skills/antigravity-delegate)。在看板仓库根目录将技能链接到 Codex，保留现有安装。
+先将完整仓库保存在可信的长期目录。在仓库根目录执行下方命令。无需额外安装 antigravity-delegate，按需准备对应的 CLI 和已授权的账户。
 
 ```sh
 skills="${CODEX_HOME:-$HOME/.codex}/skills"
@@ -30,7 +30,7 @@ python3 board.py serve
 
 画布按任务显示 Codex 和各个分工。点节点查看轮次和事件，点事件跳到对应时刻。执行耗时从启动计到提交或失败，等待验收单独显示在时间轴上。回放按本机入库时间推进，点击「回到最新」恢复跟随。对尚未结束的运行，耗时计算到当前回放位置或最近一次任务事件，无法判断进程是否仍存活。
 
-另开终端。真实运行需要已配置的 agy 和 [antigravity-delegate](https://github.com/imelonkid/melon-skills/tree/main/skills/antigravity-delegate)。委派统一使用 `board.py run`，无需先启动网页。脚本从 `CODEX_HOME`（默认 `~/.codex`）下的 `skills/antigravity-delegate/scripts/delegate.py` 启动执行器。此命令会向 AGY 发出真实只读任务，请仅在授权范围内运行。
+真实委派统一从 `board.py run` 启动，无需先开网页。建议先按[任务与交接示例](skills/melon-board/references/tasks.md)登记计划。下例调用已配置的 agy，先核实文件和授权。
 
 ```sh
 python3 board.py run demo-01 docs --cwd . --stage review --require-read README.md <<'TASK'

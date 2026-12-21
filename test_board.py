@@ -102,9 +102,19 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual([r["events"][-1]["kind"] for r in board.history(self.db)],
                          ["unknown", "failed"])
 
+    def test_error_and_conflicting_terminals_are_not_reviewable(self):
+        success = dict(event="result", status="SUCCESS", outcome="待复核", exit_code=0)
+        for tail in [[dict(event="error"),success],[success,success],
+                     [dict(success,problems=["rejected"])]]:
+            self.feed([dict(event="init"),*tail])
+            run = board.history(self.db)[-1]
+            self.assertEqual(run["events"][-1]["kind"],"failed")
+            with self.assertRaises(ValueError):
+                board.review(self.db,run["run"],"accepted")
+
     def test_storage_failure(self):
-        err = self.feed([dict(event="init")], 7, self.path.parent)
-        self.assertIn("采集未启动", err)
+        with self.assertRaisesRegex(ValueError, "采集未启动"):
+            board.capture(self.path.parent, "T", "W", ["must-not-launch"])
 
     def test_grouping(self):
         for task in ("T", "U"):
@@ -115,17 +125,13 @@ class ObserverTest(unittest.TestCase):
                          [("T", "A"), ("T", "B"), ("U", "A"), ("U", "B")])
 
     def test_policy_evidence(self):
-        root = self.path.parent
+        from strategy import policy_snapshot
         runs = [dict(task="A")]
-        self.assertEqual(len(board.strategy(self.db, runs, root)["missing"]), 2)
-        skill = root / "SKILL.md"
-        skill.write_text("只读默认用 `plan`。 private-text")
-        (root / "scripts").mkdir()
-        (root / "scripts/delegate.py").write_text('parser.add_argument("--timeout", type=int, default=90)')
+        root = policy_snapshot()
         first = board.strategy(self.db, runs, root)
-        self.assertEqual(first["timeout"], 90)
-        self.assertNotIn("private-text", str(first))
-        self.assertEqual(first["rules"][0]["name"], "只读检查")
+        self.assertEqual(first["idle"]["review"], 300)
+        self.assertIn("review",first["defaults"])
+        self.assertEqual(first["rules"][0]["name"], "只读阶段")
         item = dict(title="T", reason="R", action="S", tasks=["B"])
         report = dict(evidence=first["evidence"], items=[item])
         with self.assertRaises(ValueError):
@@ -136,10 +142,10 @@ class ObserverTest(unittest.TestCase):
         renamed = [dict(task="A", taskTitle="任务标题", workTitle="分工标题")]
         self.assertEqual(board.strategy(self.db, renamed, root)["review"]["items"], [item])
         self.assertTrue(board.strategy(self.db, [], root)["stale"])
-        skill.write_text("新规则")
+        root = dict(root, version="v2", rules=root["rules"][1:])
         updated = board.strategy(self.db, runs, root)
         self.assertEqual(len(updated["history"]), 2)
-        self.assertEqual(updated["history"][0]["removed"], ["只读检查"])
+        self.assertEqual(updated["history"][0]["removed"], ["只读阶段"])
         self.assertIsNone(updated["review"])
         with self.assertRaises(ValueError):
             board.save_review(self.db, runs, report, root)
@@ -150,8 +156,8 @@ class ObserverTest(unittest.TestCase):
         runs = board.history(self.db)
         snapshot = board.page(runs)
         self.assertNotIn(marker, snapshot)
-        self.assertEqual({k:v for k,v in payload(snapshot).items() if k!="strategy"}, {"live": False, "runs": runs, "rankings": []})
-        self.assertEqual({k:v for k,v in payload(board.page(runs, live=True)).items() if k!="strategy"}, {"live": True, "runs": runs, "rankings": []})
+        self.assertEqual({k:v for k,v in payload(snapshot).items() if k!="strategy"}, {"live": False, "runs": runs, "rankings": [], "documents": [], "analysis": None})
+        self.assertEqual({k:v for k,v in payload(board.page(runs, live=True)).items() if k!="strategy"}, {"live": True, "runs": runs, "rankings": [], "documents": [], "analysis": None})
         self.assertNotIn("<script src=", snapshot)
         self.assertIn("vue v3.5.46", snapshot)
         self.assertIn("<title>Melon Board · 委派画布</title>", snapshot)

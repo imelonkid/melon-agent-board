@@ -103,13 +103,14 @@ function restorePage(){
       chosen:saved.run===null?0:index<0?1:index+1,panel:saved.panel===true}
   }
   if(saved.screen==='policy')return {screen:'policy',policyTab:[0,1,2].includes(saved.policyTab)?saved.policyTab:0}
-  return ['home','history','analysis'].includes(saved.screen)?{screen:saved.screen}:{}
+  return ['home','history','analysis','documents'].includes(saved.screen)?{screen:saved.screen}:{}
 }
 const savedTheme=readSetting('localStorage',themeKey)
 const app=Vue.createApp({
   data:()=>({live:seed.live,offline:false,rows:parse(seed.runs),task:seed.runs.at(-1)?.task,
     lookup:'',theme:['Light','Dark','System'].includes(savedTheme)?savedTheme:'Light',paused:false,showRecent:true,windowSize:seed.runs.length>20?20:0,
-    menu:[['home','总览','layout'],['history','任务中心','layers'],['policy','代理策略','tree'],['analysis','数据分析','bars']],
+    menu:[['home','总览','layout'],['history','任务中心','layers'],['documents','任务交接','list'],['policy','代理策略','tree'],['analysis','数据分析','bars']],
+    documents:seed.documents||[],analysis:seed.analysis,
     strategy:seed.strategy,policyTab:0,finding:null,
     grading:'全部',
     category:'',modelFilter:'',plotMode:0,periodOnly:false,
@@ -137,6 +138,7 @@ const app=Vue.createApp({
     subtitle(){
       const count=this.summaries.length
       if(this.screen==='home')return count?(this.focusTasks.length?'当前有 '+this.focusTasks.length+' 项任务需要跟进':'已接入的分工均已验收')+'　·　近期 '+this.recent.length+' 个任务，'+this.graded.length+' 个已评分':'等待首次委派'
+      if(this.screen==='documents')return this.documents.length+' 份任务文档 · 决策、验收项与交付证据'
       if(this.screen==='history')return '显示 '+this.shown.length+' / '+count+' 个任务，按启动时间倒序'
       if(this.screen==='analysis')return '最近 '+this.recent.length+' 个任务 · '+this.recentRuns.length+' 轮委派'
       return '查看委派规则、实际分工与基于任务记录的优化建议。'
@@ -163,7 +165,9 @@ const app=Vue.createApp({
       const categories=new Set(this.summaries.filter(a=>a.report).map(a=>a.report.category))
       return [...categories].map(name=>{
         const options=this.ranks.filter(r=>r.category===name)
-        return {name,options,winner:options.find(r=>r.eligible),total:this.summaries.filter(a=>a.report?.category===name).length}
+        const suggested=this.analysis?.stale?null:this.analysis?.report?.suggestions.find(s=>s.category===name)?.candidate
+        const winner=options.find(r=>r.model===suggested?.model && r.agent===suggested.agent && r.stage===suggested.stage)
+        return {name,options,winner,total:this.summaries.filter(a=>a.report?.category===name).length}
       })
     },
     found(){return this.summaries.filter(a=>this.matchesTask(a,this.lookup))},
@@ -332,7 +336,6 @@ const app=Vue.createApp({
     ordinal(r){return this.runs.filter(a=>a.work===r.work).findIndex(a=>a.run===r.run)+1},
     pct(ms){return (ms-this.first)*100/(this.last-this.first||1)+'%'},
     traceSeek(e){const rect=e.currentTarget.getBoundingClientRect();this.seek(Math.round(this.first+(this.last-this.first)*(e.clientX-rect.left)/rect.width))},
-    firstChoice(r){return this.ranks.find(x=>x.category===r.category&&x.eligible)===r},
     setTheme(v){
       this.theme=v
       document.documentElement.dataset.theme=v.toLowerCase()
@@ -420,7 +423,8 @@ const app=Vue.createApp({
         const text=await res.text()
         this.offline=false
         if(text!==this.previous){
-          const {runs,rankings,strategy}=JSON.parse(text)
+          const {runs,rankings,strategy,documents,analysis}=JSON.parse(text)
+          this.documents=documents||[];this.analysis=analysis
           this.rows=parse(runs);this.ranks=rankings;this.strategy=strategy;this.previous=text
           if(!this.tasks.includes(this.task)){this.task=this.tasks[0];this.reset()}
         }

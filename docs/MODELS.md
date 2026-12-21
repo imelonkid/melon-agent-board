@@ -17,9 +17,13 @@ TASK
 
 需要本机 Claude Code、已配置的 ~/.zsh/conf.d/claude.zsh 和启动进程可访问的 Token Plan 环境变量。仅读取地址和凭据引用，不执行 shell 文件。调用在空临时目录下使用 bare、无工具、无会话持久化模式。此通道不读取项目、执行代码或生成媒体。需要访问文件的审查请显式使用 --engine agy。
 
-在看板仓库运行下例会向千问发送标准输入，需先确认材料可用。运行前确认已安装 antigravity-delegate。
+在看板仓库运行下例会向千问发送标准输入，需先确认材料可用。运行前确认已配置本机 Claude Code。
 
 ```sh
 printf '%s\n' '请复核这一条产品约束是否可测试：保存后刷新应保留当前页。' |
   python3 board.py run example review --cwd "$PWD" --stage review --engine claude --model qwen3.8-flash
 ```
+
+## Codex 子会话
+
+已授权的文本审查可运行 `python3 board.py run example-02 check --cwd . --stage review --engine codex --model "$MODEL"`，从标准输入提供裁剪后的脱敏材料。明确指定本机支持的型号。使用临时工作区、只读沙箱和受限的 CLI 功能，遇到工具事件拒绝验收。此通道不提供文件读取或写入能力证明。CLI 版本差异可能导致不兼容，失败后先检查现场，不换模型重跑。

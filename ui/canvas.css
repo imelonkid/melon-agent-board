@@ -449,3 +449,11 @@ pre.prompt-text,.prompt-part p{white-space:pre-wrap}
 .prompt-part strong{display:block;color:var(--sub);font-size:12px}
 .prompt-part p{margin:6px 0 0}
 .prompt-part code{display:block;margin-top:5px;padding:4px 6px;border-radius:5px;background:var(--code);font-size:12px;white-space:pre-wrap}
+
+.taskDoc { margin: 0 0 18px; padding: 22px 24px; overflow-wrap: anywhere; }
+.taskDoc h2 { margin: 16px 0 8px; font-size: 19px; }
+.taskDoc section { border-top: 1px solid var(--line); padding: 14px 0; }
+.taskDoc p { margin: 8px 0; line-height: 1.65; color: var(--sub); }
+.taskDoc small { color: var(--sub); line-height: 1.6; }
+.taskDoc details { margin: 12px 0; }
+.taskDoc .line { flex-wrap: wrap; gap: 10px; }

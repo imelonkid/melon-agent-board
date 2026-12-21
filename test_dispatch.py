@@ -43,7 +43,7 @@ class DispatchTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.home = self.root / "test home"
-        self.script = self.home / "skills/antigravity-delegate/scripts/delegate.py"
+        self.script = self.home / "isolated/delegate.py"
         self.script.parent.mkdir(parents=True)
         self.script.write_text(FAKE)
         self.db = self.root / "test.db"
@@ -57,7 +57,10 @@ class DispatchTests(unittest.TestCase):
                       "--stage", "test-argument"]
 
     def cli(self, *args, verdict="pass"):
-        return subprocess.run([sys.executable, board.__file__, "--db", str(self.db), *args],
+        bootstrap = ("from pathlib import Path; import sys,board,routing; "
+                     "routing.SCRIPTS['agy']=Path(sys.argv.pop(1)); sys.exit(board.main())")
+        return subprocess.run([sys.executable, "-c", bootstrap, str(self.script), "--db", str(self.db), *args],
+                              cwd=Path(board.__file__).parent,
                               env=dict(os.environ, CODEX_HOME=str(self.home), VERDICT=verdict),
                               input="sample input", text=True, capture_output=True)
 
@@ -110,9 +113,17 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 2)
         self.assertEqual(self.file.read_text(), "before")
 
+    def test_missing_terminal_fails_even_when_child_exits_zero(self):
+        self.script.write_text("print('{\"event\":\"init\"}')")
+        result = self.cli("run", "task", "change", "--cwd", str(self.root), "--stage", "review")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(board.history(self.connection)[0]["events"][-1]["kind"], "unknown")
+
     def test_invalid_request_never_starts_a_model(self):
         for flags in [
             ["task", "change", "--stage", "small", *self.options],
+            ["--save-prompt", "task", "change", "--stag", "small", *self.options],
+            ["task", "change", "--stage", "review", "--engine", "codex", "--engine", "agy", *self.options],
             ["--save-prompt", "task", "change", "--stage", "unit", *self.options, *self.check],
             ["task", "change", "--stage", "review", "--stage", "fix", *self.options, *self.check],
             ["task", "change", "--stage", "review", *self.options, *self.check],
@@ -122,6 +133,6 @@ class DispatchTests(unittest.TestCase):
         self.script.unlink()
         missing = self.cli("run", "task", "work", "--cwd", str(self.root), "--stage", "review")
         self.assertNotEqual(missing.returncode, 0)
-        self.assertIn("antigravity-delegate", missing.stderr)
+        self.assertIn("找不到委派脚本", missing.stderr)
         self.assertFalse((self.root/"calls").exists())
         self.assertEqual(board.history(self.connection), [])

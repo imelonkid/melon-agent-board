@@ -1,8 +1,7 @@
-"""Local, read-only Skill inspection and evidence-bound lead reviews."""
+"""Bundled policy metadata and evidence-bound lead reviews."""
 import hashlib
 import json
-import re
-from routing import skill_root
+from delegation.policy import IDLE_SECONDS, STAGE_MODELS, PATCH_MODELS, READ_ONLY_STAGES
 
 from scoring import MIN_TASKS
 
@@ -15,43 +14,18 @@ CREATE TABLE IF NOT EXISTS diagnoses (
 );
 """
 
-# Only expose recognised clauses, never the whole local Skill or its examples.
-CLAUSES = [
-    ("任务授权", "仅在用户授权的项目与任务范围内委派。", "Codex 确认范围后发起"),
-    ("并行协作", "多个助手同时工作时拆分文件归属。", "按文件划分责任"),
-    ("只读检查", "只读默认用 `plan`。", "Antigravity · plan"),
-    ("授权修改", "已获准修改时，在命令中为每个可写文件或子目录添加 `--edit 相对路径`，启用 `accept-edits`。", "Antigravity · accept-edits"),
-    ("继续追问", "续问在同一项目加 `--conversation 上次的会话ID`，重申本轮范围。", "沿用指定会话"),
-    ("独立验收", "核对文件、差异或测试结果，区分直接调用和阅读记录。", "Codex 核实交付物"),
-    ("失败处理", "修改任务中断后先检查差异，避免重复写入。", "中断后先核对差异"),
-]
-
-
 def digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def inspect_skill(folder=None):
-    root = folder or skill_root()
-    sources = {}
-    for file in ("SKILL.md", "scripts/delegate.py"):
-        try:
-            sources[file] = (root / file).read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            sources[file] = None
-    text = sources["SKILL.md"] or ""
-    script = sources["scripts/delegate.py"] or ""
-    rules = []
-    for name, clause, summary in CLAUSES:
-        for line, value in enumerate(text.splitlines(), 1):
-            if clause in value and not value.startswith("<!--"):
-                rules.append(dict(name=name, summary=summary, quote=clause, line=line))
-                break
-    timeout = re.search(r'add_argument\("--timeout", type=int, default=(\d+)', script)
-    return dict(version=digest(sources), rules=rules, threshold=MIN_TASKS,
-                missing=[name for name, value in sources.items() if not value],
-                timeout=int(timeout.group(1)) if timeout else None,
-                cliDefault='"--mode"' in script and '"--model"' not in script and "'--model'" not in script)
+def policy_snapshot():
+    rules = [
+        dict(name="只读阶段", summary="禁止编辑", quote=" · ".join(sorted(READ_ONLY_STAGES))),
+        dict(name="受控编码", summary="独立审核与本机测试", quote=" · ".join(sorted(PATCH_MODELS))),
+        dict(name="Codex", summary="独立只读子会话", quote="显式指定模型，只发送获准的文本"),
+    ]
+    settings = dict(defaults={**STAGE_MODELS, **PATCH_MODELS}, idle=IDLE_SECONDS, rules=rules)
+    return dict(**settings, version=digest(settings), threshold=MIN_TASKS, missing=[])
 
 
 def evidence_key(version, runs):
@@ -60,8 +34,8 @@ def evidence_key(version, runs):
     return digest([version, records])
 
 
-def strategy(db, runs, folder=None):
-    result = inspect_skill(folder)
+def strategy(db, runs, snapshot=None):
+    result = dict(snapshot or policy_snapshot())
     version = result["version"]
     evidence = evidence_key(version, runs)
     result.update(evidence=evidence, history=[], review=None)
@@ -88,8 +62,8 @@ def strategy(db, runs, folder=None):
     return result
 
 
-def save_review(db, runs, report, folder=None):
-    key = evidence_key(inspect_skill(folder)["version"], runs)
+def save_review(db, runs, report, snapshot=None):
+    key = evidence_key((snapshot or policy_snapshot())["version"], runs)
     if not isinstance(report, dict) or report.get("evidence") != key:
         raise ValueError("规则或任务已变化，请重新分析")
     items = report.get("items")
