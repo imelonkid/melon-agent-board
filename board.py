@@ -116,9 +116,13 @@ def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None,
                 sessions.bind(db, key, resolution, session)
             work = decision.record_run(db, *key, author=internal.get("author") if internal else None,
                                        require_plan=require_plan)
+            if work and "binding" in work and resolution is None:
+                raise ValueError("评分计划仅支持内置派发")
             if resolution:
                 if work:
                     routing.check_plan(work, resolution)
+                    if "binding" in work and work["binding"].get("reviewRoute") != (internal or {}).get("reviewRoute"):
+                        raise ValueError("受控审核路由与评分计划不符，请重新绑定")
                 db.execute("INSERT INTO run_resolutions VALUES(?,?)", (key[2], json.dumps(resolution)))
             if project:
                 db.execute("INSERT OR IGNORE INTO task_projects VALUES(?,?)", (key[0], project))
@@ -655,6 +659,12 @@ def dispatch(args, parser):
         options, _ = probe.parse_known_args(args.args)
         args.cwd = options.cwd
         if not legacy:
+            if not options.stage:
+                with closing(connect(args.db)) as db:
+                    stage = decision.bound_stage(db, args.task, args.work)
+                if stage:
+                    args.args[:0] = ["--stage", stage]
+                    options.stage = [stage]
             if len(options.engine) > 1:
                 parser.error("每轮只能指定一个 --engine")
             if options.engine:
@@ -693,7 +703,8 @@ def dispatch(args, parser):
     if args.action == "code":
         with closing(connect(args.db)) as db:
             try:
-                return coding.execute(db, args, capture_run, review)
+                return coding.execute(db, args, capture_run, review,
+                                      model_path=policy_path(args.db).with_suffix(".routes.db"))
             except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
                 parser.error(str(exc))
 
@@ -781,10 +792,10 @@ def main():
                 parser.error(str(exc))
         elif args.action == "task":
             try:
-                decision.execute(db, args)
+                decision.execute(db, args, model_path=policy_path(args.db).with_suffix(".routes.db"))
                 if args.task_action == "close":
                     worker.schedule(args.db)
-            except ValueError as exc:
+            except (ValueError, OSError) as exc:
                 parser.error(str(exc))
         elif args.action in ("project", "takeover"):
             try:

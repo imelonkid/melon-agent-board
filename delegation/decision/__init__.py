@@ -48,7 +48,7 @@ def _items(values):
         _text(value)
 
 
-def _validate(plan):
+def _validate(plan, *, scored=False):
     _fields(plan, ("base", "goal", "choice", "reason"),
             ("criteria", "works", "constraints", "size", "risk", "policy"))
     mode = plan["choice"]
@@ -59,7 +59,7 @@ def _validate(plan):
     criteria = plan.setdefault("criteria", {})
     _items(criteria)
     works = plan.setdefault("works", {})
-    if not isinstance(works, dict) or bool(works) != (mode in ("delegate", "hybrid")):
+    if not isinstance(works, dict) or bool(works) != (scored or mode in ("delegate", "hybrid")):
         raise ValueError("仅委派或混合决策应指定非空 works")
     for work, item in works.items():
         _alias(work)
@@ -76,6 +76,10 @@ def _context(plan, work):
     item = plan["works"].get(work)
     if item is None:
         return None
+    if "assessment" in plan:
+        snapshot = plan["assessment"]
+        item = dict(item, binding=snapshot["resolved"][work], scores=snapshot["works"][work]["scores"],
+                    independent_of=snapshot["works"][work]["independent_of"])
     return {**item, "goal": plan["goal"], "constraints": plan.get("constraints"),
             "risk": plan.get("risk"), "policy": plan.get("policy"),
             "criteria": {key: plan["criteria"][key] for key in item["criteria"]}}
@@ -101,6 +105,19 @@ def _stale(plans, version, work):
     return any(_context(plan, work) != original for rev, plan in plans.items() if rev > version)
 
 
+def bound_stage(db, task, work):
+    """Stage hint only. The start transaction checks the actual binding again."""
+    row = db.execute("SELECT plan FROM task_decisions WHERE task=? ORDER BY revision DESC LIMIT 1",
+                     (task,)).fetchone()
+    if row:
+        snapshot = json.loads(row[0]).get("assessment")
+        if snapshot and work in snapshot["resolved"]:
+            binding = snapshot["resolved"][work]
+            if binding["lead"]:
+                raise ValueError("宿主职责无需启动外部执行端")
+            return binding["stage"]
+
+
 def record_run(db, task, work, run, *, author=None, require_plan=False):
     """Called in the same transaction as the start event, before spawning."""
     current = _current(db, task)
@@ -121,7 +138,7 @@ def record_run(db, task, work, run, *, author=None, require_plan=False):
         raise ValueError("分工未列入当前计划")
     db.execute("INSERT INTO task_run_links VALUES(?,?,?,?,?)", (run, task, work, version, author))
     if author is None:
-        return plans[version]["works"][work]
+        return _context(plans[version], work)
 
 
 def summary(db):
@@ -178,6 +195,10 @@ def _handoff(db, task, work, report):
         raise ValueError("分工与输入版本不匹配")
     run = report.get("run")
     source = report.setdefault("source", "board" if run else "lead")
+    if "assessment" in plans[version]:
+        lead = plans[version]["assessment"]["resolved"][work]["lead"]
+        if source != ("lead" if lead else "board"):
+            raise ValueError("交接来源与评分计划不符，接管须重新绑定")
     if source in ("board", "historical"):
         row = db.execute("""SELECT l.revision FROM events e LEFT JOIN task_run_links l ON e.run=l.run
             WHERE e.task=? AND e.work=? AND e.run=? AND e.kind='start'""", (task, work, run)).fetchone()
@@ -197,7 +218,7 @@ def _handoff(db, task, work, report):
                (task, work, version, run, json.dumps(report)))
 
 
-def update(db, task, action, data, work=None):
+def update(db, task, action, data, work=None, *, assessment=None):
     """Serialize decision changes, dispatch bindings, handoffs and lead closure."""
     _alias(task)
     with db:
@@ -207,7 +228,9 @@ def update(db, task, action, data, work=None):
         if _closed(db, task):
             raise ValueError("任务已结项")
         if action == "plan":
-            _validate(data)
+            _validate(data, scored=assessment is not None)
+            if assessment is not None:
+                data = dict(data, assessment=assessment)
             if type(data["base"]) is not int or data["base"] != revision:
                 raise ValueError("计划已变更，请核对 base")
             db.execute("INSERT INTO task_decisions(task,revision,mode,plan) VALUES(?,?,?,?)",
@@ -239,6 +262,11 @@ def update(db, task, action, data, work=None):
 def add_parser(sub):
     cmd = sub.add_parser("task", help="登记决策、查看任务、交接分工及主控结项")
     commands = cmd.add_subparsers(dest="task_action", required=True)
+    preview = commands.add_parser("decide", help="读取评分和依据，预览工作流与模型绑定")
+    preview.add_argument("task")
+    preview.add_argument("--policy", help="指定评分与角色配置 JSON 文件")
+    preview.add_argument("--allow", action="append", help="本次允许的外部执行端，可重复")
+    preview.add_argument("--apply", action="store_true", help="登记为新计划，不启动执行端")
     for name, help_text in (("plan", "从标准输入读取完整决策 JSON，首次 base 为 0"),
                             ("show", "查看任务文档与历史"),
                             ("input", "生成仅含本分工的输入摘要"),
@@ -250,9 +278,23 @@ def add_parser(sub):
             action.add_argument("work")
 
 
-def execute(db, args):
+def execute(db, args, *, model_path=None):
     action, task = args.task_action, args.task
-    if action not in ("show", "input"):
+    if action == "decide":
+        import routing
+        from . import planning
+        _alias(task)
+        policy = planning.load_policy(args.policy or planning.DEFAULT_POLICY)
+        routes = routing.routes(model_path)
+        allowed = args.allow
+        if args.apply or allowed is not None:
+            allowed = sorted(set(allowed or []))
+        snapshot = planning.prepare(json.load(sys.stdin), policy, routes, allowed)
+        if not args.apply:
+            print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+            return
+        update(db, task, "plan", planning.to_plan(snapshot), assessment=snapshot)
+    elif action not in ("show", "input"):
         update(db, task, action, json.load(sys.stdin), getattr(args, "work", None))
     result = view(db, task)
     if action == "input":

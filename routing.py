@@ -13,6 +13,7 @@ from delegation.policy import PATCH_MODELS, STAGE_MODELS, READ_ONLY_STAGES
 
 ROOT = Path(__file__).resolve().parent / "delegation"
 FLAGSHIPS = set(PATCH_MODELS.values())
+PATCH_REVIEW = "patch_review"
 PATCHES = {"small":"小型编码","unit":"单元测试","fix":"局部修复"}
 ENGINES = {"agy": "Antigravity", "claude": "Claude Code", "codex": "Codex"}
 SCRIPTS = {"agy": ROOT / "delegate.py", "claude": ROOT / "delegate.py",
@@ -24,7 +25,7 @@ def delegate_script(engine="agy"):
 
 
 LABELS = dict(product="产品规划", prototype="原型设计", design="技术方案", architecture="架构设计",
-              implement="常规编码", complex="复杂实现", maintenance="日常维护", review="独立审查",
+              implement="常规编码", complex="复杂实现", maintenance="日常维护", review="独立审查", patch_review="受控补丁复核",
               rework="返工修复", escalate="疑难诊断", takeover="疑难接管", acceptance="产品验收", **PATCHES)
 LEAD = {"product", "prototype", "takeover", "acceptance"}
 CATALOG = dict(agy=[], codex=[], claude=[], errors={}, at=None, codexAt=None)
@@ -86,7 +87,7 @@ def routes(path, presets=STAGE_MODELS):
             continue
         options[k] = (["codex/current"] + ["codex/"+v for v in models["codex"]] if k in LEAD
                       else ["agy/"+v for v in models["agy"]])
-        if k in READ_ONLY_STAGES:
+        if k in READ_ONLY_STAGES and k != PATCH_REVIEW:
             options[k] += ["claude/"+v for v in models["claude"]]
     history = []
     if path and path.exists():
@@ -94,7 +95,9 @@ def routes(path, presets=STAGE_MODELS):
             history = [dict(version=v,routes={**defaults, **json.loads(r)}) for v,r in
                        db.execute("SELECT version,routes FROM model_versions ORDER BY version DESC")]
     history.append(dict(version=0,routes=defaults))
-    return dict(**history[0],defaults=defaults,lead=sorted(LEAD),history=history,labels=LABELS,options=options,catalog=models)
+    return dict(**history[0], defaults=defaults, lead=sorted(LEAD), history=history,
+                labels=LABELS, options=options, catalog=models,
+                requiredReviews={stage: PATCH_REVIEW for stage in PATCHES})
 
 
 def validate(policy, values):
@@ -147,6 +150,12 @@ def preflight(command, path):
 
 def check_plan(work, resolved):
     # Free-form role names are descriptive. Recognized agent IDs and model IDs bind a dispatch.
+    if "binding" in work:
+        binding = work["binding"]
+        if binding["lead"]:
+            raise ValueError("宿主职责不能通过外部轮次派发")
+        if any(resolved.get(k) != binding[k] for k in ("stage", "engine", "model")):
+            raise ValueError("派发与评分计划的阶段、执行端或模型不一致，请重新绑定")
     owner = work["owner"]
     agent = next((k for k, v in ENGINES.items() if owner.lower() in (k,v.lower())), None)
     if agent and agent != resolved["engine"]:

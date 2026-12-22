@@ -21,9 +21,10 @@ STAGE_MODELS = {
     "maintenance": "gemini-4-hydrogen-medium",
     "swarm": "gemini-pro-orchestrator-neon",
 }
+STAGE_MODELS["patch_review"] = STAGE_MODELS["review"]
 PATCH_MODELS = {"small": "qwen4-max", "unit": "qwen4-max", "fix": "deepseek-v4-pro"}
 SWARM_MODELS = frozenset({"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator"})
-READ_ONLY_STAGES = frozenset({"design", "architecture", "escalate", "review"})
+READ_ONLY_STAGES = frozenset({"design", "architecture", "escalate", "review", "patch_review"})
 EDIT_REQUIRED_STAGES = frozenset({"implement", "complex", "rework", "swarm"})
 
 

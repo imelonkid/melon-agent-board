@@ -158,6 +158,68 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 4)
         self.assertFalse(self.connection.execute("SELECT 1 FROM run_prompts").fetchall())
 
+    def test_model_for_patch_review_is_independent_of_text_review(self):
+        from unittest.mock import patch
+        import routing
+        path = board.policy_path(self.db).with_suffix(".routes.db")
+        with patch.dict(routing.CATALOG, agy=["audit-model"], claude=["qwen3.8-flash"]):
+            current = routing.routes(path)
+            routing.save(path, current, dict(current["routes"], patch_review="agy/audit-model",
+                                              review="claude/qwen3.8-flash"))
+        self.plan("受控测试", "生成测试")
+        result = self.cli("run", "受控测试", "生成测试", "--stage", "unit", *self.options, *self.check)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.calls()[1][1]
+        self.assertEqual(args[args.index("--model")+1], "audit-model")
+        self.assertEqual(args[args.index("--stage")+1], "patch_review")
+        self.assertIn("--require-read", args)
+
+    def test_scored_run_uses_bound_stage_and_refuses_mismatch(self):
+        data = (Path(board.__file__).parent/"docs/examples/自然生态.json").read_text()
+        result = subprocess.run([sys.executable, board.__file__, "--db", str(self.db),
+                                 "task", "decide", "生态", "--allow", "agy", "--apply"],
+                                input=data, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        flags = ["run", "生态", "开发-鸭群", *self.options]
+        for args in [["--stage", "implement"], ["--model", "other-model"]]:
+            failure = self.cli(*flags, *args)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn("评分计划", failure.stderr)
+        self.assertFalse((self.root/"calls").exists())
+        result = self.cli(*flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.calls()[0][1]
+        self.assertEqual(args[args.index("--stage")+1], "complex")
+
+    def test_scored_delivery_to_closure(self):
+        from delegation.decision import planning
+        import routing
+        data = json.loads((Path(board.__file__).parent/"docs/examples/自然生态.json").read_text())
+        snapshot = planning.prepare(data, planning.load_policy(planning.DEFAULT_POLICY),
+                                    routing.routes(None), ["agy"])
+        task = "生态全流程"
+        db = self.connection
+        board.decision.update(db, task, "plan", planning.to_plan(snapshot), assessment=snapshot)
+        for work in snapshot["works"]:
+            report = dict(version=1, summary="模拟交接", evidence="临时库及测试适配器")
+            target = snapshot["resolved"][work]
+            if target["lead"]:
+                report["source"] = "lead"
+            else:
+                flags = self.options if target["stage"] in ("complex","implement") else ["--cwd",str(self.root)]
+                result = self.cli("run", task, work, *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run = self.calls()[-1][0]
+                board.review(db, run, "accepted")
+                report["run"] = run
+            board.decision.update(db, task, "handoff", report, work)
+        board.decision.update(db, task, "close", dict(version=1, summary="通过", evidence="全部已验收"))
+        doc = board.decision.view(db, task)
+        self.assertTrue(doc["closed"])
+        self.assertEqual(doc["missing"], [])
+        self.assertEqual(len(doc["runs"]), 6)
+        self.assertEqual(len(doc["handoffs"]), 8)
+
     def test_explicit_legacy_script_remains_draft_only(self):
         legacy = self.script.rename(self.root / "legacy.py")
         flags = ["--cwd", str(self.root), "--stage", "small"]
