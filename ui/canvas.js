@@ -71,9 +71,58 @@ const delivered=r=>['accepted','rejected'].includes(status(r))&&
     ['failed','unknown'].includes(e.kind)||e.failure||e.timeout?.reason)
 const runScore=(r,report)=>delivered(r)?report?.scores?.[r.run]:null
 const graded=a=>isNum(a.report?.score)&&a.runs.some(delivered)
-const engine=r=>r?.engine||(r?'Antigravity':'待启动')
+const engine=r=>r?.engine||r?.resolution?.observedEngine||(r?'未知':'待启动')
 const modelName=r=>done(r)?.selected_model||'未记录'
 const taskLabel=r=>({start:'执行中',step:'执行中',init:'执行中',submitted:'待复核',accepted:'已验收'}[status(r)]||'需处理')
+const taskFlow=(doc,runs=[])=>{
+  if(!doc)return []
+  // Only link runs explicitly identified by this plan or a historical handoff.
+  // Handoffs arrive in insertion order. The server marks superseded ones stale.
+  const linked=new Map(),latest=new Map(),byWork=new Map()
+  for(const r of doc.runs)if(!r.stale)linked.set(r.run,r.work)
+  for(const h of doc.handoffs){
+    if(h.stale)continue
+    latest.set(h.work,h)
+    if(h.run)linked.set(h.run,h.work)
+  }
+  for(const r of runs){
+    const name=linked.get(r.run)
+    if(!name)continue
+    if(!byWork.has(name))byWork.set(name,[])
+    byWork.get(name).push(r)
+  }
+  const norm=v=>v.trim().toLowerCase()
+  return Object.entries(doc.plan.works).map(([name,work])=>{
+    const resolved=doc.plan.assessment?.resolved[name]
+    const deps=Object.keys(work.deps||{})
+    const plannedEngine=resolved?.engine
+    const plannedModel=resolved?.model||work.model
+    const source=resolved?.source==='native'?'原生代理':resolved?.lead?'主控':''
+    const planned=[source,plannedEngine||work.owner,plannedModel].filter(Boolean).join(' · ')
+    const handoff=latest.get(name)
+    const workRuns=byWork.get(name)||[]
+    const r=workRuns.at(-1)
+    const direct=handoff&&['native','lead'].includes(handoff.source)
+    const prefix=direct?(handoff.source==='native'?'原生代理':'主控'):''
+    // Compare engine identifiers only. Older rows may only have a display name.
+    const observedKey=direct?handoff.execution?.engine:r?.resolution?.observedEngine
+    const actualEngine=observedKey||(!direct&&r?.engine)
+    const actualModel=direct?handoff.execution?.model:r&&(done(r)?.selected_model||r.resolution?.observed)
+    const reason=direct?handoff.execution?.reason:r?.resolution?.reason
+    const actual=!handoff&&!r?'未启动':[prefix,actualEngine||(!direct&&'执行端未知'),actualModel||'模型未知'].filter(Boolean).join(' · ')
+    const state=direct?'已交接':r?stateLabel(r):handoff?'已交接':labels.future
+    const color=direct?palette.accepted:r?palette[status(r)]:palette.future
+    const diffs=[]
+    if(plannedEngine&&observedKey&&norm(plannedEngine)!==norm(observedKey)){
+      diffs.push(`执行端偏离：${plannedEngine} → ${actualEngine}`)
+    }
+    if(plannedModel&&actualModel&&norm(plannedModel)!==norm(actualModel)){
+      diffs.push(`模型偏离：${plannedModel} → ${actualModel}`)
+    }
+    const deviation=diffs.length?diffs.join(' · ')+`（${reason||'原因未上报'}）`:''
+    return {name,role:work.role,deps,planned,actual,state,color,deviation,handoff,runs:workRuns}
+  })
+}
 const summarize=(task,runs,doc)=>{
   const first=runs[0]?.events[0].ms??Date.parse(doc.decisions[0].at)
   const last=Math.max(first,...runs.map(r=>r.events.at(-1).ms),
@@ -126,9 +175,10 @@ function restorePage(){
   if(!saved)return {}
   if(saved.screen==='task'){
     const runs=seed.runs.filter(r=>r.task===saved.task)
-    if(!runs.length)return {screen:'history'}
+    const hasDoc=seed.documents?.some(d=>d.task===saved.task)
+    if(!runs.length&&!hasDoc)return {screen:'history'}
     const index=runs.findIndex(r=>r.run===saved.run)
-    return {screen:'task',task:saved.task,detail:saved.detail===true,
+    return {screen:'task',task:saved.task,detail:!!runs.length&&saved.detail===true,planOpen:!!hasDoc&&(!runs.length||saved.planOpen===true),
       view:[0,1,2].includes(saved.view)?saved.view:0,
       chosen:saved.run===null?0:index<0?1:index+1,panel:saved.panel===true}
   }
@@ -137,7 +187,7 @@ function restorePage(){
 }
 const savedTheme=readSetting('localStorage',themeKey)
 const app=Vue.createApp({
-  data:()=>({controlNotes:{},live:seed.live,offline:false,rows:parse(seed.runs),task:seed.runs.at(-1)?.task,
+  data:()=>({planOpen:false,controlNotes:{},live:seed.live,offline:false,rows:parse(seed.runs),task:seed.runs.at(-1)?.task,
     lookup:'',theme:['Light','Dark','System'].includes(savedTheme)?savedTheme:'Light',paused:false,showRecent:true,windowSize:seed.runs.length>20?20:0,
     menu:[['home','总览','layout'],['history','任务中心','layers'],['documents','任务交接','list'],['policy','代理策略','tree'],['analysis','数据分析','bars']],
     grouped:readSetting('localStorage','melon-board.grouped')!==false,
@@ -155,7 +205,7 @@ const app=Vue.createApp({
   computed:{
     pageState(){
       const screen=this.screen
-      if(screen==='task')return {screen,task:this.task,detail:this.detail,view:this.view,
+      if(screen==='task')return {screen,task:this.task,detail:this.detail,planOpen:this.showPlan,view:this.view,
         run:this.runs[this.chosen-1]?.run??null,panel:this.panel}
       return screen==='policy'?{screen,policyTab:this.policyTab}:{screen}
     },
@@ -237,7 +287,7 @@ const app=Vue.createApp({
     },
     failureOptions(){return [...new Set(this.rows.map(failureLabel).filter(Boolean))]},
     reliability(){
-      const all=new Map(['Codex','Claude Code','Antigravity'].map(name=>[name,[]]))
+      const all=new Map()
       for(const r of this.recentRuns){
         if(!all.has(engine(r)))all.set(engine(r),[])
         all.get(engine(r)).push(r)
@@ -399,7 +449,23 @@ const app=Vue.createApp({
       })
       return list
     },
-    tasks(){return [...new Set(this.rows.map(r=>r.task))].reverse()},
+    tasks(){return [...new Set([...this.documents.map(d=>d.task),...this.rows.map(r=>r.task)])].reverse()},
+    taskDoc(){return this.documents.find(d=>d.task===this.task)},
+    showPlan(){return !!this.taskDoc&&this.planOpen},
+    flowNodes(){return taskFlow(this.taskDoc,this.runs)},
+    flowGroups(){
+      const groups=[],waiting=new Map(this.flowNodes.map(n=>[n.name,n]))
+      while(waiting.size){
+        const ready=[...waiting.values()].filter(n=>n.deps.every(dep=>!waiting.has(dep)))
+        if(!ready.length){
+          groups.push([...waiting.values()].map(n=>({...n,deviation:'计划存在循环依赖，无法排序'})))
+          break
+        }
+        groups.push(ready)
+        for(const node of ready)waiting.delete(node.name)
+      }
+      return groups
+    },
     runs(){return this.rows.filter(r=>r.task===this.task)},
     names(){return this.runs.map(r=>'R'+this.ordinal(r)+' · '+r.workTitle)},
     matches(){
@@ -444,7 +510,7 @@ const app=Vue.createApp({
           elapsed:r?this.elapsed(r):0,x:488,y:i*rowPitch,...this.offsets[i+1]}
       })
       const accepted=children.filter(n=>n.state==='accepted').length
-      return [{id:'root',engine:'Codex',name:this.active?.title,label:'主控',color:'var(--ink)',note:'已委派 '+visible.size+' 次 · 已验收 '+accepted+' 次',
+      return [{id:'root',engine:'主控',name:this.active?.title,label:'主控',color:'var(--ink)',note:'已委派 '+visible.size+' 次 · 已验收 '+accepted+' 次',
         x:0,y:rowPitch*(children.length-1)/2,...this.offsets[0]},...children]
     },
     stats(){
@@ -517,13 +583,14 @@ const app=Vue.createApp({
       this.latest();this.screen=screen;this.detail=false;this.query='';this.lookup=''
     },
     openTask(task){
-      if(!this.rows.some(r=>r.task===task)){
-        this.go('documents',true)
-        this.$nextTick(()=>document.getElementById('doc-'+task)?.scrollIntoView())
-        return
-      }
-      this.go('task');this.task=task;this.reset();this.view=0;this.traceZoom=1},
-    tab(open){this.latest();this.detail=open;this.query='';if(open)this.view=0},
+      this.go('task');this.task=task;this.reset();this.view=0;this.traceZoom=1
+      this.planOpen=!!this.taskDoc
+    },
+    planTab(){this.latest();this.detail=false;this.planOpen=true;this.query=''},
+    tab(open){
+      if(open&&!this.runs.length&&this.taskDoc){this.planTab();return}
+      this.planOpen=false;this.latest();this.detail=open;this.query='';if(open)this.view=0
+    },
     inspectRun(r){this.tab(true);this.pickRun(r)},
     pickRun(r){this.pick(this.runs.findIndex(a=>a.run===r.run)+1)},
     color:k=>palette[k],

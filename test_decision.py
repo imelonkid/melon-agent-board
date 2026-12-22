@@ -192,13 +192,37 @@ class TaskTests(unittest.TestCase):
             self.update("plan", plan())
         self.assertEqual(self.doc()["revision"], 1)
 
+    def test_new_manual_delegation_requires_explicit_choice(self):
+        proc = subprocess.run([sys.executable, board.__file__, "--db", str(self.path),
+                               "task", "plan", "task"], input=json.dumps(plan()),
+                              text=True, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--manual-reason", proc.stderr)
+        self.assertEqual(decision.summary(self.db), [])
+
+    def test_empty_first_plan_does_not_skip_manual_reason(self):
+        self.update("plan", dict(base=0, goal="试验", choice="direct", reason="主控执行"))
+        with self.assertRaisesRegex(ValueError, "manual-reason"):
+            decision.update(self.db, "task", "plan", plan(1), manual_reason="")
+        self.assertEqual(self.doc()["revision"], 1)
+
+    def test_native_metadata_is_scoped_and_optional(self):
+        self.update("plan", plan())
+        for source, payload in [("lead", {"engine": "x"}), ("native", {"tokens": 1}),
+                                ("native", {"model": ""}), ("native", [])]:
+            with self.assertRaises(ValueError):
+                self.update("handoff", report(source=source, execution=payload), "cli")
+        self.update("handoff", report(source="native"), "cli")
+        self.assertNotIn("execution", self.doc()["handoffs"][0])
+        self.assertEqual(self.doc()["runs"], [])
+
     def test_real_cli_only_shares_selected_context(self):
         def cli(*args, data=None):
             proc = subprocess.run([sys.executable, board.__file__, "--db", str(self.path), "task", *args],
                                   text=True, capture_output=True, input=json.dumps(data))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             return json.loads(proc.stdout)
-        cli("plan", "task", data=plan())
+        cli("plan", "task", "--manual-reason", "手工演示", data=plan())
         scope = cli("input", "task", "cli")
         self.assertEqual(scope["criteria"], {"a": "测试通过"})
         self.assertNotIn("agy", json.dumps(scope))

@@ -25,7 +25,7 @@ JSON
 先判断任务和各子项的规模与风险，选 direct（主控直做）、delegate（委派）、hybrid（部分委派）或 blocked（受阻）。仅 delegate 和 hybrid 需要填写 works。每个分工引用稳定验收项。初始 base 为 0，改派前用 show 读取当前 revision，以此为 base 提交完整新计划。已结项的任务不可重开。
 
 ```sh
-python3 "$BOARD" task plan example-01 <<'JSON'
+python3 "$BOARD" task plan example-01 --manual-reason "演示手工分工" <<'JSON'
 {"base":0,"choice":"hybrid","goal":"核对安装说明","reason":"独立检查，主控验证命令","criteria":{"setup":"列出缺失的本机依赖"},"works":{"docs":{"owner":"Antigravity","criteria":["setup"]}}}
 JSON
 python3 "$BOARD" task input example-01 docs
@@ -74,3 +74,15 @@ python3 "$BOARD" run --recover "$RUN_ID" example-01 plan --cwd "$PROJECT" --stag
 - 需要写入或收到 check 建议时，核对后加 `--checked`。重申当前输入、允许范围、完整验收条件和待办。审核者没有作者的历史，不能仅写“按上轮约定修改”。
 - 换模型、改派或缺少历史时，先按需更新计划，再加 `--recovery handoff --checked`，从标准输入提供脱敏成果、验证结果和剩余工作。确需全量重做时使用 `--recovery restart --checked`。两者均启动新会话，需要再次保留时加 `--keep-session`。原会话失效不会自动改派。实际由主控接管时按既有 takeover 流程登记。
 - Claude Code 使用指定会话，Codex 使用指定线程，Antigravity 使用指定对话。三者不互相传递原始历史。Board 默认不存提示词，CLI 可能在本机保留原文。结项清除 Board 的续接标识，历史导入只保留轮次关系。原生 CLI 日志遵循各自的保留设置。
+
+## 分工约束和原生执行
+
+预览保持只读。新建手工委派或混合计划需提供 `--manual-reason`，原因随计划保存。既有手工任务可继续交接。已登记评分计划只能通过新的评分版本调整，不能降为手工计划。前置分工须完成有效交接，进行中或待审核的前置轮次会阻止启动和交接。
+
+默认使用阶段路由。需要宿主原生子代理时，在对应候选的现有宿主阶段上增加 `"source":"native"`，预览及登记均须显式 `--allow native`。角色、阶段和模型继续由配置解析。宿主实际执行后，以 native 交接，可附以下脱敏字段，未知项省略。
+
+```json
+{"version":1,"source":"native","summary":"完成兼容检查","evidence":"测试报告已核对","execution":{"engine":"执行端上报标识","model":"实际上报模型","reason":"偏离原因或执行说明"}}
+```
+
+原生信息属于宿主声明。交接时间不代表启动时间。计划、交接和真实轮次在任务画布对照，历史缺项不推测，不补写事件或用量。任务交接页保留历次决策与证据。执行详情只回放真实轮次。

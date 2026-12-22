@@ -186,9 +186,27 @@ class DispatchTests(unittest.TestCase):
             self.assertNotEqual(failure.returncode, 0)
             self.assertIn("评分计划", failure.stderr)
         self.assertFalse((self.root/"calls").exists())
+        premature = self.cli(*flags)
+        self.assertNotEqual(premature.returncode, 0)
+        self.assertFalse((self.root/"calls").exists())
+        db = self.connection
+        plan = board.decision.view(db, "生态")["plan"]
+        for work in plan["works"]:
+            if work == "开发-鸭群":
+                break
+            report = dict(version=1, summary="已交接", evidence="模拟执行")
+            if plan["assessment"]["resolved"][work]["lead"]:
+                report["source"] = "lead"
+            else:
+                opts = self.options if plan["assessment"]["resolved"][work]["stage"] == "complex" else ["--cwd", str(self.root)]
+                attempt = self.cli("run", "生态", work, *opts)
+                self.assertEqual(attempt.returncode, 0, attempt.stderr)
+                report["run"] = self.calls()[-1][0]
+                board.review(db, report["run"], "accepted")
+            board.decision.update(db, "生态", "handoff", report, work)
         result = self.cli(*flags)
         self.assertEqual(result.returncode, 0, result.stderr)
-        args = self.calls()[0][1]
+        args = self.calls()[-1][1]
         self.assertEqual(args[args.index("--stage")+1], "complex")
 
     def test_scored_delivery_to_closure(self):

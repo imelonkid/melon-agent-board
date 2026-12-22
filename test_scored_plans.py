@@ -156,3 +156,37 @@ class ScoredPlans(unittest.TestCase):
                          internal={"role":"author", "reviewRoute":"other/model"}, require_plan=True)
         self.assertEqual(board.history(db), [])
         self.assertFalse(db.execute("SELECT * FROM task_run_links").fetchall())
+
+    def test_native_source_follows_host_policy_and_explicit_authorization(self):
+        self.policy["rules"]["modes"] = [{"otherwise": "joint"}]
+        self.policy["rules"]["steps"] = [{"id": "样本", "role": "检查人"}]
+        self.policy["bindings"] = {"检查人": [{"stage": "acceptance", "source": "native"}]}
+        path = self.db.with_suffix(".json")
+        path.write_text(json.dumps(self.policy))
+        self.assertIn("授权", self.cli("--policy", str(path), "--apply", success=False))
+        result = self.cli("--policy", str(path), "--allow", "native", "--apply")
+        self.assertEqual(result["plan"]["assessment"]["resolved"]["样本"]["source"], "native")
+        db = board.connect(self.db)
+        self.addCleanup(db.close)
+        receipt = dict(version=1, summary="检查", evidence="已核对")
+        with self.assertRaisesRegex(ValueError, "来源"):
+            board.decision.update(db, "村庄", "handoff", dict(receipt, source="lead"), "样本")
+        handoff = dict(receipt, source="native", execution={"model": "observed-model", "reason": "自主报告"})
+        board.decision.update(db, "村庄", "handoff", handoff, "样本")
+        board.decision.update(db, "村庄", "close", receipt)
+        self.assertEqual(board.decision.view(db, "村庄")["handoffs"][0]["execution"], handoff["execution"])
+        self.assertFalse(board.history(db))
+
+    def test_manual_plan_cannot_replace_scored_workflow(self):
+        self.cli("--apply", "--allow", "agy")
+        db = board.connect(self.db)
+        self.addCleanup(db.close)
+        with self.assertRaisesRegex(ValueError, "评分计划"):
+            board.decision.update(db, "村庄", "plan", dict(
+                base=1, goal="改走手工", reason="尝试跳过审核", choice="direct"))
+        with self.assertRaisesRegex(ValueError, "前置分工"):
+            board.decision.update(db, "村庄", "handoff", dict(
+                version=1, source="lead", summary="无", evidence="无"), "产品验收")
+        doc = board.decision.view(db, "村庄")
+        self.assertEqual(doc["revision"], 1)
+        self.assertFalse(doc["handoffs"])
