@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "rules": {
+    "modes": [
+      {"when": {"D": {"gte": 3}, "I": {"gte": 3}}, "value": "modules"},
+      {"otherwise": "joint"}
+    ],
+    "steps": [
+      {"id": "产品设计", "role": "产品与视觉", "when": {"P": {"gte": 2}}},
+      {"id": "技术方案", "role": "技术架构", "any": [{"C": {"gte": 3}}, {"R": {"gte": 3}}]},
+      {"id": "方案审核", "role": "方案复核", "when": {"R": {"gte": 3}}, "independent_of": ["技术方案"]},
+      {"id": "开发", "expand": true, "select": [
+        {"when": {"C": {"lte": 1}, "R": {"lte": 1}}, "role": "轻量开发"},
+        {"otherwise": "核心开发"}
+      ]},
+      {"id": "测试", "role": "测试编写", "any": [{"T": {"gte": 2}}, {"R": {"gte": 2}}]},
+      {"id": "代码复核", "role": "独立复核", "independent_of": ["开发", "测试"]},
+      {"id": "产品验收", "role": "产品验收", "independent_of": ["开发", "测试"]}
+    ]
+  },
+  "bindings": {
+    "产品与视觉": [{"stage": "prototype"}],
+    "技术架构": [{"stage": "architecture"}],
+    "方案复核": [{"stage": "design"}],
+    "核心开发": [{"stage": "complex", "when": {"C": {"gte": 3}}}, {"stage": "implement"}],
+    "轻量开发": [{"stage": "small"}, {"stage": "implement"}],
+    "测试编写": [{"stage": "unit"}, {"stage": "implement"}],
+    "独立复核": [{"stage": "review"}],
+    "产品验收": [{"stage": "acceptance"}]
+  }
+}
