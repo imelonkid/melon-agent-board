@@ -124,6 +124,8 @@ def append(db, key, kind, tool="", selected_model=None, usage=None, reason=None,
                     if "binding" in work and work["binding"].get("reviewRoute") != (internal or {}).get("reviewRoute"):
                         raise ValueError("受控审核路由与评分计划不符，请重新绑定")
                 db.execute("INSERT INTO run_resolutions VALUES(?,?)", (key[2], json.dumps(resolution)))
+            if work and "binding" in work:
+                decision.check_dependencies(db, key[0], key[1])
             if project:
                 db.execute("INSERT OR IGNORE INTO task_projects VALUES(?,?)", (key[0], project))
         if phase or failure_code:
@@ -268,9 +270,10 @@ def capture(path, task, work, command, source=None, project=None, *, internal=No
                                 db.execute("INSERT OR REPLACE INTO run_engines VALUES(?,?)",
                                            (run, routing.ENGINES[engine]))
                             observed = data.get("model")
-                            if (resolution and engine == "agy" and event == "init"
-                                    and isinstance(observed, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", observed)):
-                                resolution["observed"] = observed
+                            if resolution and event == "init" and isinstance(engine, str) and engine in routing.ENGINES:
+                                resolution["observedEngine"] = engine
+                                if isinstance(observed, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", observed):
+                                    resolution["observed"] = observed
                                 db.execute("UPDATE run_resolutions SET details=? WHERE run=?",
                                            (json.dumps(resolution), run))
                             # Thread IDs are opaque. Do not persist raw CLI messages or paths.

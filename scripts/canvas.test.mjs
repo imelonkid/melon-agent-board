@@ -428,7 +428,7 @@ test('independent rejection keeps its score when the lead takes over',()=>{
   author.assessment={score:44,scores:{author:44},rework_runs:[]}
   const v=board([author])
   assert.equal(v.models[0].score,'44.0')
-  assert.equal(v.reliability.find(a=>a.name==='Antigravity').takeovers,1)
+  assert.equal(v.reliability.find(a=>a.name==='未知').takeovers,1)
   v.rows[0].audit.verified=false
   assert.equal(v.models.length,0)
 })
@@ -476,8 +476,8 @@ test('quality excludes unverified outputs even if legacy scores exist',()=>{
   assert.equal(v.models[0].score,'92.0')
   assert.equal(v.models[0].count,1)
   for(const r of v.runs.slice(0,-1))assert.equal(v.runScore(r,v.report),null)
-  assert.equal(v.reliability.find(g=>g.name==='Claude Code').count,0)
-  const stats=v.reliability.find(g=>g.name==='Antigravity')
+  assert.deepEqual(Array.from(v.reliability,group=>group.name),['未知'])
+  const stats=v.reliability.find(g=>g.name==='未知')
   assert.equal(stats.delivered,1)
   assert.equal(stats.failed,3)
   assert.equal(stats.causes.get('审核受阻'),2)
@@ -585,4 +585,67 @@ test('session recovery links accepted turns without counting a retry and respect
   v.seek(110)
   assert.equal(v.nodes[2].original.run,'a')
   assert.equal(v.nodes[1].relation,'')
+})
+
+test('task flow shows native, legacy unknown and unstarted nodes without polluting runs and flags model deviation',()=>{
+  const at=new Date(10).toISOString()
+  const v=board([])
+  v.documents=[{
+    task:'plan-task',
+    plan:{
+      goal:'计划展示',
+      works:{
+        nativeWork:{model:'gpt-5'},
+        legacyWork:{model:'gpt-5'},
+        pendingWork:{model:'gpt-5',deps:{nativeWork:'交接'}}
+      }
+    },
+    decisions:[{at}],
+    handoffs:[
+      {work:'nativeWork',source:'native',at,execution:{engine:'Codex',model:'gpt-5'}},
+      {work:'legacyWork',source:'native',at}
+    ],
+    runs:[],
+    missing:['pendingWork']
+  }]
+  v.openTask('plan-task')
+  assert.equal(v.screen,'task')
+  assert.equal(v.showPlan,true)
+  assert.equal(v.runs.length,0)
+  assert.equal(v.nodes.length,1)
+  const byName=new Map(v.flowNodes.map(n=>[n.name,n]))
+  assert.equal(byName.get('nativeWork').actual,'原生代理 · Codex · gpt-5')
+  assert.equal(byName.get('nativeWork').state,'已交接')
+  assert.equal(byName.get('legacyWork').actual,'原生代理 · 模型未知')
+  assert.equal(byName.get('legacyWork').state,'已交接')
+  assert.equal(byName.get('pendingWork').actual,'未启动')
+  assert.equal(byName.get('pendingWork').state,'未启动')
+
+  const r={...row('r1','impl',100,'submitted','accepted'),task:'drift-task',engine:'Antigravity'}
+  r.events[1].selected_model='gemini-2.5-pro'
+  const d=board([r])
+  d.documents=[{
+    task:'drift-task',
+    plan:{goal:'偏离检查',works:{impl:{model:'gpt-5'}}},
+    decisions:[{at}],
+    handoffs:[],
+    runs:[{run:'r1',work:'impl'}],
+    missing:[]
+  }]
+  d.openTask('drift-task')
+  assert.equal(d.runs.length,1)
+  assert.equal(d.flowNodes[0].actual,'Antigravity · gemini-2.5-pro')
+  assert.match(d.flowNodes[0].deviation,/模型偏离：gpt-5 → gemini-2.5-pro.*原因未上报/)
+})
+
+test('an explicit historical link survives stale associations without promoting a requested engine',()=>{
+  const r=row('old','资料',1,'submitted','accepted')
+  r.resolution={engine:'requested',model:'planned'}
+  const v=board([r])
+  v.documents=[{task:r.task,plan:{works:{资料:{owner:'owner'}}},
+    runs:[{run:r.run,work:r.work,stale:true}],
+    handoffs:[{work:r.work,source:'historical',run:r.run}]}]
+  assert.equal(v.flowNodes[0].runs.length,1)
+  assert.equal(v.flowNodes[0].actual,'执行端未知 · 模型未知')
+  assert.equal(v.flowNodes[0].deviation,'')
 })

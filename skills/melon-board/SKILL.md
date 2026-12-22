@@ -33,7 +33,7 @@ python3 "$BOARD" run --help
 普通任务由主控决定直做或委派。复杂任务参阅[通用分工与约束](references/execution.md)。宿主原生子会话按宿主授权执行，结果用 native 标明。不要对同一工作再启动 CLI。独立只读 Codex 子会话用下方同一入口，在分工别名后传 `--cwd "$PROJECT" --engine codex --model "$MODEL" --stage review`，从标准输入提供授权文本。MODEL 必须是明确可用的子模型。此通道不提供文件实读证据，禁止传编辑路径或留存提示词。不要把请求的模型名当成实际路由。
 
 - 先查阅[任务与交接](references/tasks.md)，按任务规模、风险和已获授权选择执行端与阶段。用户只要求本地工作时不向外发送材料。多项工作划清文件归属，主控负责最终验收。
-- 独立目标用 task decide --apply 或手工 task plan 登记决策，结项用 task close。按同一目标复用任务别名，按职责区分分工别名。重试保持别名，保留每轮的 run_id。隔离副本用作 --cwd，--project-root 仍指向原项目。默认不留存提示词。
+- 新实施目标先用 task decide 预览，同一输入与授权范围用 --apply 登记，外部节点按绑定用 run 启动。用户要求按决策结果执行时禁止切换手工计划。只有明确选择手工流程时才能用 task plan --manual-reason 说明原因。异常先查 recovery，按需重新评分并核对版本与依赖，结项用 task close。按同一目标复用任务别名，按职责区分分工别名。重试保持别名，保留每轮的 run_id。隔离副本用作 --cwd，--project-root 仍指向原项目。默认不留存提示词。
 - 下面是已授权的只读复核示例。先按交接示例登记 example-01 的 docs 分工，确认文件存在和材料范围。命令会调用真实模型。
 
 ```sh

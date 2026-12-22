@@ -13,7 +13,9 @@ def _validate_bindings(bindings):
         if not isinstance(candidates, list):
             raise ValueError(f"{role} 的候选须为列表")
         for candidate in candidates:
-            _fields(candidate, ("stage",), ("when",))
+            _fields(candidate, ("stage",), ("when", "source"))
+            if "source" in candidate and candidate["source"] != "native":
+                raise ValueError("可选 source 仅允许 native")
             _text(candidate["stage"])
             if "when" in candidate:
                 validate_when(candidate["when"])
@@ -40,6 +42,11 @@ def _candidates(work, bindings, routes, allowed):
             reasons.append(f"阶段 {stage} 的执行端 {engine} 未获授权")
             continue
         target = dict(stage=stage, engine=engine, model=model, lead=lead)
+        if "source" in rule:
+            if not lead or (allowed is not None and "native" not in allowed):
+                reasons.append(f"阶段 {stage} 需要宿主路由且须授权原生代理")
+                continue
+            target["source"] = rule["source"]
         audit = routes.get("requiredReviews", {}).get(stage)
         if audit:
             reviewer = routes["routes"].get(audit)

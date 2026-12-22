@@ -5,7 +5,7 @@
 <style>/* CSS */</style>
 <div id="app" v-cloak>
 <div class="rail" v-show="!collapsed">
-  <div class="logo line"><img src="__ICON__" width="31" height="31" alt=""><div><strong>Melon Board</strong><small>本地工作区 · Codex</small></div></div>
+  <div class="logo line"><img src="__ICON__" width="31" height="31" alt=""><div><strong>Melon Board</strong><small>本地工作区</small></div></div>
   <label class="sideSearch line"><icon name="search"></icon><input ref="lookup" v-model="lookup" placeholder="搜索任务、类型…" @keydown.enter="searchTasks" @keydown.esc="lookup=''"><kbd>⌘K</kbd></label>
   <div v-if="lookup" class="sideResults">
     <button v-for="a in found" @click="openTask(a.task);lookup=''">{{a.title}}</button>
@@ -20,7 +20,7 @@
     <template v-if="showRecent"><button v-for="a in focusTasks.slice(0,6)" @click="openTask(a.task);tab(true)"><i :style="{color:a.color}"></i><span>{{a.title}}</span><time class="push">{{a.state}}</time></button></template>
   </div>
   <div class="rail-foot">
-    <div class="line local"><span class="mark"><icon name="terminal"></icon></span><div><b>Codex</b><small>主控 · 本地委派</small></div><span class="push pill">{{live?'本机':'离线'}}</span></div>
+    <div class="line local"><span class="mark"><icon name="terminal"></icon></span><div><b>主控</b><small>本地委派</small></div><span class="push pill">{{live?'本机':'离线'}}</span></div>
     <div class="segments themes"><button v-for="(v,k) in ['Light','Dark','System']" @click="setTheme(v)" :class="{selected:theme===v}"><icon :name="['sun','moon','monitor'][k]"></icon>{{v}}</button></div>
   </div>
 </div>
@@ -91,6 +91,7 @@
       <span class="tag">{{({hybrid:'混合执行',delegate:'委派',direct:'主控直做',blocked:'受阻'})[doc.mode]}}</span>
       <small>{{doc.task}} · v{{doc.revision}}</small>
       <span class="push">{{doc.closed?'已结项':'未结项'}}</span>
+      <button class="box" @click="openTask(doc.task)">查看任务画布　›</button>
     </div>
     <h2>{{doc.plan.goal}}</h2>
     <p>{{doc.plan.reason}}</p>
@@ -112,7 +113,6 @@
       </div>
     </section>
     <p v-if="doc.closed"><b>主控结项　</b>{{doc.closure.summary}} · {{doc.closure.evidence}}</p>
-    <button v-if="tasks.includes(doc.task)" class="box" @click="openTask(doc.task)">查看实际执行路径　›</button>
   </article>
 </template>
 <template v-if="screen==='policy'">
@@ -274,21 +274,21 @@
   <article class="analysisPanel">
     <div class="line blockTitle"><icon name="bars"></icon>用量与节约<small class="push">本期 {{usageSummary.tasks}} 个任务 · {{usageSummary.runs}} 轮委派</small></div>
     <div class="breakdown">
-      <div><small>GPT 主控用量</small><strong :title="exactTitle(usageSummary.leadTokens)">{{num(usageSummary.leadTokens)}}</strong><small>{{usageSummary.leadKnown}} / {{usageSummary.tasks}} 任务已报</small></div>
-      <div><small>GPT 节约率</small><strong :title="usageSummary.gptSaved!=null?'基线 '+exactNum(usageSummary.gptBase)+' token · GPT 主控 '+exactNum(usageSummary.gptUsed)+' token':undefined">{{rateText(usageSummary.gptSaved)}}</strong><small>{{usageSummary.gptComparable?usageSummary.gptComparable+' / '+usageSummary.tasks+' 任务可比':'缺少基线或主控用量'}}</small></div>
+      <div><small>主控用量</small><strong :title="exactTitle(usageSummary.leadTokens)">{{num(usageSummary.leadTokens)}}</strong><small>{{usageSummary.leadKnown}} / {{usageSummary.tasks}} 任务已报</small></div>
+      <div><small>主控节约率</small><strong :title="usageSummary.gptSaved!=null?'基线 '+exactNum(usageSummary.gptBase)+' token · 主控 '+exactNum(usageSummary.gptUsed)+' token':undefined">{{rateText(usageSummary.gptSaved)}}</strong><small>{{usageSummary.gptComparable?usageSummary.gptComparable+' / '+usageSummary.tasks+' 任务可比':'缺少基线或主控用量'}}</small></div>
       <div><small>总体用量</small><strong :title="exactTitle(usageSummary.totalTokens)">{{num(usageSummary.totalTokens)}}</strong><small>{{usageSummary.totalKnown}} / {{usageSummary.tasks}} 任务完整</small></div>
       <div><small>总体节约率</small><strong :title="usageSummary.totalSaved!=null?'基线 '+exactNum(usageSummary.totalBase)+' token · 总体 '+exactNum(usageSummary.totalUsed)+' token':undefined">{{rateText(usageSummary.totalSaved)}}</strong><small>{{usageSummary.totalComparable?usageSummary.totalComparable+' / '+usageSummary.tasks+' 任务可比':'缺少完整用量或基线'}}</small></div>
       <div><small>委派用量</small><strong :title="exactTitle(usageSummary.agyTokens)">{{num(usageSummary.agyTokens)}}</strong><small>{{usageSummary.agyKnown}} / {{usageSummary.runs}} 轮已报</small></div>
     </div>
     <div class="coverageRow">
-      <div class="line coverageLabel">GPT 主控覆盖 <b>{{pctInt(usageSummary.leadKnown,usageSummary.tasks)}}</b><div class="progress"><span :style="{width:usageSummary.leadCoverage*100+'%'}"></span></div></div>
+      <div class="line coverageLabel">主控覆盖 <b>{{pctInt(usageSummary.leadKnown,usageSummary.tasks)}}</b><div class="progress"><span :style="{width:usageSummary.leadCoverage*100+'%'}"></span></div></div>
       <div class="line coverageLabel">总体完整覆盖 <b>{{pctInt(usageSummary.totalKnown,usageSummary.tasks)}}</b><div class="progress"><span :style="{width:usageSummary.totalCoverage*100+'%'}"></span></div></div>
       <div class="line coverageLabel">执行端轮次覆盖 <b>{{pctInt(usageSummary.agyKnown,usageSummary.runs)}}</b><div class="progress"><span :style="{width:usageSummary.agyCoverage*100+'%'}"></span></div></div>
     </div>
     <div class="agyDetail">
       <div v-for="item in usageStats.slice(1)"><small>执行端 {{item[0]}}</small><b :title="exactTitle(item[1])">{{num(item[1])}}</b><small>{{item[2]}}/{{recentRuns.length}} 轮</small></div>
     </div>
-    <small>仅统计已上报项，缺失不按 0 计入且不推断费用。GPT 节约率需非零基线与主控用量。总体用量与总体节约率需主控与全部 执行端轮次完整。执行端总量取 CLI 汇总，不叠加可能重复的思考与缓存。</small>
+    <small>仅统计已上报项，缺失不按 0 计入且不推断费用。主控节约率需非零基线与主控用量。总体用量与总体节约率需主控与全部 执行端轮次完整。执行端总量取 CLI 汇总，不叠加可能重复的思考与缓存。</small>
   </article>
   <article class="analysisPanel">
     <div class="line blockTitle"><icon name="layers"></icon>模型质量<small class="push">各执行端 · 本期已交付</small></div>
@@ -361,7 +361,7 @@
   <b :title="a.task">{{a.title}}</b><time>{{stamp(a.first).slice(0,19)}}</time><span :title="a.report?.category">{{a.report?.category||'待分类'}}</span>
   <span :title="a.models.join(' / ')">{{a.models[0]||'—'}}{{a.models.length>1?' +'+(a.models.length-1):''}}</span><span>{{a.runs.length}}</span>
   <span class="tag" :style="{color:a.color}">{{a.state}}</span><time>{{duration(a.elapsed)}}</time>
-  <span :title="(a.tokens!=null?exactNum(a.tokens)+' token':'未上报')+' · '+a.covered+'/'+a.runs.length+' 轮上报'+(a.leadTokens!=null?' · GPT 主控 '+exactNum(a.leadTokens)+' token':'')">{{num(a.tokens)}} <small v-if="a.covered<a.runs.length">({{a.covered}}/{{a.runs.length}})</small></span>
+  <span :title="(a.tokens!=null?exactNum(a.tokens)+' token':'未上报')+' · '+a.covered+'/'+a.runs.length+' 轮上报'+(a.leadTokens!=null?' · 主控 '+exactNum(a.leadTokens)+' token':'')">{{num(a.tokens)}} <small v-if="a.covered<a.runs.length">({{a.covered}}/{{a.runs.length}})</small></span>
   <span>{{a.report?.rework_runs.length??'—'}}</span><b>{{gradedTask(a)?a.report.score:'—'}}</b>
 </button>
 </template>
@@ -370,21 +370,52 @@
 </div></article>
 </div></div>
 <template v-else-if="active">
-<div class="tabs line"><button :class="{selected:!detail}" @click="tab(false)">执行概况</button><button :class="{selected:detail}" @click="tab(true)">执行详情</button>
-<small class="push"><span v-if="detail" class="task-date">{{stamp(first).slice(0,10)}}　·　Codex 主控　·　</span>{{active.runs.length}} 轮委派　·　<span :title="exactTitle(active.leadTokens)">GPT {{num(active.leadTokens)}}</span>　·　<span :title="exactTitle(active.tokens)">执行端 {{num(active.tokens)}}</span></small>
+<div class="tabs line"><button v-if="taskDoc" :class="{selected:showPlan}" @click="planTab()">任务画布</button><button :class="{selected:!detail && !showPlan}" @click="tab(false)">执行概况</button><button v-if="runs.length" :class="{selected:detail}" @click="tab(true)">执行详情</button>
+<small class="push"><span v-if="detail && runs.length" class="task-date">{{stamp(first).slice(0,10)}}　·　主控　·　</span>{{active.runs.length}} 轮委派　·　<span :title="exactTitle(active.leadTokens)">主控 {{num(active.leadTokens)}}</span>　·　<span :title="exactTitle(active.tokens)">执行端 {{num(active.tokens)}}</span></small>
 <div v-if="detail" class="stats"><div v-for="s in stats" :style="{color:s.color}"><i></i>{{s.label}} <b>{{s.count}}</b></div></div>
 </div>
-<div class="scroll" :key="task" v-if="!detail"><div class="wrap">
-<div class="headline line"><h1>{{active.title}}</h1><span class="tag" :style="{color:active.color}">{{active.state}}</span><button class="push box" @click="tab(true)">查看画布 →</button></div>
+<div v-if="showPlan" class="scroll plan-canvas" :key="task">
+  <div class="wrap">
+    <div class="headline line"><h1>{{taskDoc.plan.goal}}</h1><span class="tag" :style="{color:active.color}">{{active.state}}</span>
+      <small class="push">计划 v{{taskDoc.revision}} · {{flowNodes.length}} 项分工 · {{taskDoc.handoffs.length}} 次交接</small>
+    </div>
+    <p class="flow-caption">{{taskDoc.plan.reason}}</p>
+    <p v-if="!runs.length" class="flow-caption">根据计划与交接展示。暂无看板轮次，未上报的模型、时间和用量保留为未知。</p>
+    <div class="flow-map" v-if="flowNodes.length">
+      <section v-for="(group,index) in flowGroups" :key="index">
+        <div class="flow-level"><b>{{String(index+1).padStart(2,'0')}}</b><span>{{group.length}} 项</span></div>
+        <div class="flow-cards">
+          <article v-for="node in group" :key="node.name" class="flow-card">
+            <div class="line"><strong>{{node.name}}</strong><small class="tag push" :style="{color:node.color}">{{node.state}}</small></div>
+            <p v-if="node.role">{{node.role}}</p>
+            <p v-if="node.deps.length">依赖 {{node.deps.join('、')}}</p>
+            <dl><dt>计划</dt><dd>{{node.planned}}</dd><dt>执行</dt><dd>{{node.actual}}</dd></dl>
+            <p class="flow-warning" v-if="node.deviation">{{node.deviation}}</p>
+            <details v-if="node.handoff"><summary>{{node.handoff.summary}}</summary>
+              <p>交接于 {{stamp(Date.parse(node.handoff.at)).slice(0,19)}}</p>
+              <p>{{node.handoff.evidence}}</p>
+              <p v-if="node.handoff.execution">宿主上报 · {{node.handoff.execution.reason || '未说明原因'}}</p>
+            </details>
+            <button v-for="r in node.runs" :key="r.run" class="box" @click="inspectRun(r)">R{{ordinal(r)}} · {{stateLabel(r)}}　›</button>
+          </article>
+        </div>
+      </section>
+    </div>
+    <p v-else>当前计划尚未拆分分工。</p>
+    <article v-if="taskDoc.closure" class="flow-close"><b>结项</b>　{{taskDoc.closure.summary}}<p>{{taskDoc.closure.evidence}}</p></article>
+  </div>
+</div>
+<div class="scroll" :key="task" v-else-if="!detail"><div class="wrap">
+<div class="headline line"><h1>{{active.title}}</h1><span class="tag" :style="{color:active.color}">{{active.state}}</span><button class="push box" @click="taskDoc ? planTab() : tab(true)">查看画布 →</button></div>
 <div class="metrics">
 <div class="metric"><div>任务评分</div><strong class="blue">{{gradedTask(active)?report.score:'—'}}</strong><small>{{gradedTask(active)?'权重覆盖 '+report.coverage+'%':report?'无交付评分':'等待主控评估'}}</small></div>
 <div class="metric"><div>任务跨度</div><strong>{{duration(active.elapsed)}}</strong><small>首个启动 → 最后记录</small></div>
-<div class="metric"><div>GPT 主控用量</div><strong :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</strong><small :title="exactTitle(active.totalTokens,' token（主控 + 执行端）')">{{active.leadTokens!=null?'主控已上报':'主控未上报'}} · 总体 {{num(active.totalTokens)}}</small></div>
-<div class="metric"><div>GPT 节约率</div><strong :title="active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · GPT 主控 '+exactNum(active.leadTokens)+' token':undefined">{{rateText(active.gptSaved)}}</strong><small :title="active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':exactTitle(active.baselineTokens,' token（基线）')">总体节约 {{rateText(active.totalSaved)}} · {{active.baselineTokens!=null?'基线 '+num(active.baselineTokens):'缺少基线'}}</small></div>
+<div class="metric"><div>主控用量</div><strong :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</strong><small :title="exactTitle(active.totalTokens,' token（主控 + 执行端）')">{{active.leadTokens!=null?'主控已上报':'主控未上报'}} · 总体 {{num(active.totalTokens)}}</small></div>
+<div class="metric"><div>主控节约率</div><strong :title="active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 主控 '+exactNum(active.leadTokens)+' token':undefined">{{rateText(active.gptSaved)}}</strong><small :title="active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':exactTitle(active.baselineTokens,' token（基线）')">总体节约 {{rateText(active.totalSaved)}} · {{active.baselineTokens!=null?'基线 '+num(active.baselineTokens):'缺少基线'}}</small></div>
 </div>
 <div class="pair">
 <article><div class="line"><b>本次代理策略</b><span class="tag push">{{report?.category||'待分类'}}</span></div>
-<p>{{report?.strategy||'本次策略尚未登记'}}</p><h3>主控评价 · Codex</h3><p>{{report?.reason||'等待验收与结项'}}</p></article>
+<p>{{report?.strategy||'本次策略尚未登记'}}</p><h3>主控评价</h3><p>{{report?.reason||'等待验收与结项'}}</p></article>
 <article><div class="line"><b>评分明细</b><small class="push">返工 {{report?.rework_runs.length??'—'}} 次</small></div>
 <div class="dimension" v-for="v in gradedTask(active)?dimensions:[]"><span>{{v[1]}} <small>{{v[2]}}%</small></span><div><div :style="{width:(report?.parts[v[0]]??0)+'%'}"></div></div><b>{{report?.parts[v[0]]??'—'}}</b></div>
 <small>缺失项不参与加权 · 仅对交付结果评分</small>
@@ -396,16 +427,16 @@
 </div>
 <article class="usage"><div class="line"><b>Agent 用量与模型评分</b><small class="push">单位 · token（悬浮看精确值）</small></div>
 <div class="breakdown usageSummary">
-  <div><small>GPT 主控用量</small><strong :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</strong><small>{{active.leadTokens!=null?'已上报 (1/1)':'未上报 (0/1)'}}</small></div>
-  <div><small>GPT 节约率</small><strong :title="active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · GPT 主控 '+exactNum(active.leadTokens)+' token':undefined">{{rateText(active.gptSaved)}}</strong><small :title="exactTitle(active.baselineTokens,' token（基线）')">{{active.gptSaved!=null?'基线 '+num(active.baselineTokens):'缺少基线或主控用量'}}</small></div>
+  <div><small>主控用量</small><strong :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</strong><small>{{active.leadTokens!=null?'已上报 (1/1)':'未上报 (0/1)'}}</small></div>
+  <div><small>主控节约率</small><strong :title="active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 主控 '+exactNum(active.leadTokens)+' token':undefined">{{rateText(active.gptSaved)}}</strong><small :title="exactTitle(active.baselineTokens,' token（基线）')">{{active.gptSaved!=null?'基线 '+num(active.baselineTokens):'缺少基线或主控用量'}}</small></div>
   <div><small>总体用量</small><strong :title="exactTitle(active.totalTokens)">{{num(active.totalTokens)}}</strong><small>{{active.totalTokens!=null?'主控 + 执行端 完整':'主控或 执行端 未报全'}}</small></div>
   <div><small>总体节约率</small><strong :title="active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':undefined">{{rateText(active.totalSaved)}}</strong><small>{{active.totalSaved!=null?'主控 + 执行端 合计':'缺少完整用量或基线'}}</small></div>
   <div><small>委派用量</small><strong :title="exactTitle(active.tokens)">{{num(active.tokens)}}</strong><small>{{active.covered}} / {{runs.length}} 轮已报 ({{pctInt(active.covered,runs.length)}})</small></div>
 </div>
 <div class="hscroll">
 <div class="use head"><span>Agent</span><span>分工</span><span>轮次</span><span>模型</span><span>输入</span><span>输出</span><span>思考</span><span>缓存读取</span><span>总量</span><span>本轮分</span></div>
-<div class="use"><b>Codex</b><span>主控</span><span>—</span><span>未上报</span><span v-for="k in 4">—</span><b :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</b><span>—</span></div>
-<button class="use" v-for="r in runs" @click="inspectRun(r)"><span>{{r.engine||'Antigravity'}}</span><b :title="r.work">{{r.workTitle}}</b><span>R{{ordinal(r)}}</span>
+<div class="use"><b>—</b><span>主控</span><span>—</span><span>未上报</span><span v-for="k in 4">—</span><b :title="exactTitle(active.leadTokens)">{{num(active.leadTokens)}}</b><span>—</span></div>
+<button class="use" v-for="r in runs" @click="inspectRun(r)"><span>{{r.engine||'未知'}}</span><b :title="r.work">{{r.workTitle}}</b><span>R{{ordinal(r)}}</span>
 <span :title="model(r)">{{model(r)}}</span><span v-for="k in tokens" :title="exactTitle(usage(r)?.[k[0]])">{{num(usage(r)?.[k[0]])}}</span><b class="blue">{{runScore(r,report)??'—'}}</b></button>
 </div><small>— 表示未上报，缺失不按 0 计入且不推断费用。思考与缓存可能已计入输入或输出，执行端总量取 CLI 最终值。模型分为主控对本轮的评价。</small></article>
 </div></div>
@@ -436,7 +467,7 @@
           <h2 :title="k?runs[k-1].work:task">{{n.name}}</h2>
           <div v-if="k" class="model" :title="model(n.record)">模型 · {{model(n.record)}}</div>
           <div class="muted nodeNote" :class="{alert:n.record?.takeover,good:n.retry}" :title="n.note">{{n.note}}</div>
-          <div class="line bottom"><span :title="exactTitle(k?usage(n.record)?.total_tokens:(cursor===null?active.leadTokens:null))">{{k?(usage(n.record)?.total_tokens!=null?num(usage(n.record)?.total_tokens)+' token':'—'):'GPT 主控 · '+(cursor===null&&active.leadTokens!=null?num(active.leadTokens)+' token':'—')}}</span><time class="push">{{k?duration(n.elapsed):total+' 条事件'}}</time></div>
+          <div class="line bottom"><span :title="exactTitle(k?usage(n.record)?.total_tokens:(cursor===null?active.leadTokens:null))">{{k?(usage(n.record)?.total_tokens!=null?num(usage(n.record)?.total_tokens)+' token':'—'):'主控 · '+(cursor===null&&active.leadTokens!=null?num(active.leadTokens)+' token':'—')}}</span><time class="push">{{k?duration(n.elapsed):total+' 条事件'}}</time></div>
         </button>
       </div>
     </div>
@@ -523,8 +554,8 @@
       </div>
     </template>
     <div v-else-if="!chosen" class="details">
-      <p>GPT 主控用量<b :title="exactTitle(cursor===null?active.leadTokens:null)">{{num(cursor===null?active.leadTokens:null)}}</b></p>
-      <p>GPT 节约率<b :title="cursor===null&&active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · GPT 主控 '+exactNum(active.leadTokens)+' token':undefined">{{cursor===null?rateText(active.gptSaved):'—'}}</b></p>
+      <p>主控用量<b :title="exactTitle(cursor===null?active.leadTokens:null)">{{num(cursor===null?active.leadTokens:null)}}</b></p>
+      <p>主控节约率<b :title="cursor===null&&active.gptSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 主控 '+exactNum(active.leadTokens)+' token':undefined">{{cursor===null?rateText(active.gptSaved):'—'}}</b></p>
       <p>总体用量<b :title="exactTitle(cursor===null?active.totalTokens:null)">{{num(cursor===null?active.totalTokens:null)}}</b></p>
       <p>总体节约率<b :title="cursor===null&&active.totalSaved!=null?'基线 '+exactNum(active.baselineTokens)+' token · 总体 '+exactNum(active.totalTokens)+' token':undefined">{{cursor===null?rateText(active.totalSaved):'—'}}</b></p>
       <p>委派用量<b :title="exactTitle(visibleUsage.tokens)">{{num(visibleUsage.tokens)}} <small>({{visibleUsage.covered}}/{{visible.length}})</small></b></p>

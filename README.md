@@ -47,7 +47,7 @@ python3 board.py serve
 真实委派统一从 `board.py run` 启动，无需先开网页。新任务先按[任务与交接示例](skills/melon-board/references/tasks.md)登记计划。下例调用已配置的 agy，先核实文件和授权。
 
 ```sh
-python3 board.py task plan demo-01 <<'JSON'
+python3 board.py task plan demo-01 --manual-reason "演示只读委派" <<'JSON'
 {"base":0,"choice":"delegate","goal":"复核项目阶段","reason":"需要独立读取证据","criteria":{"read":"核对说明"},"works":{"docs":{"owner":"Antigravity","criteria":["read"]}}}
 JSON
 python3 board.py run demo-01 docs --cwd . --stage review --require-read README.md <<'TASK'
@@ -88,3 +88,7 @@ python3 board.py snapshot > data/snapshot.html
 欢迎在 [Issues](https://github.com/imelonkid/melon-board/issues) 描述你使用的宿主、委派方式，以及在哪一步看不清进度。请用虚构示例，避免上传真实对话、文件路径或日志。
 
 [MIT License](LICENSE)
+
+## 任务画布
+
+在任务中心打开已登记的计划即可查看分工、依赖、交接及计划和实际执行的差异。尚未派发和仅有原生交接的任务也可以查看。已有真实轮次时，可进入执行详情回放。旧任务无需迁移。[评分与原生执行说明](docs/DECISION.md)

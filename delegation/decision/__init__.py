@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS task_closures (
   at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), PRIMARY KEY(task,revision)
 );
 """
+PENDING = ("start", "init", "step", "submitted")
 
 
 def _fields(data, required, optional=()):
@@ -46,6 +47,13 @@ def _items(values):
     for key, value in values.items():
         _alias(key)
         _text(value)
+
+
+def _execution(value):
+    if not isinstance(value, dict) or not value.keys() <= {"engine", "model", "reason"}:
+        raise ValueError("execution 须为仅含可选 engine、model、reason 的对象")
+    for item in value.values():
+        _text(item)
 
 
 def _validate(plan, *, scored=False):
@@ -185,20 +193,57 @@ def view(db, task):
                 closure=dict(json.loads(row[0]), at=row[1]) if row else None)
 
 
+def _check_dependencies(doc, work):
+    plan = doc["plan"]
+    if "assessment" not in plan or work not in plan["works"]:
+        return
+    deps = list(plan["works"][work].get("deps", ()))
+    if not deps:
+        return
+    by_id = {r["run"]: r for r in doc["runs"]}
+    pending = {
+        by_id[r["author"]]["work"] if r["author"] else r["work"]
+        for r in doc["runs"]
+        if not r["stale"] and r["status"] in PENDING
+    }
+    unfinished = [dep for dep in deps if dep in pending]
+    if unfinished:
+        raise ValueError("前置分工仍有未决运行：" + ", ".join(unfinished))
+    missing = [dep for dep in deps if dep in doc["missing"] or dep not in plan["works"]]
+    if missing:
+        raise ValueError("前置分工尚未完成有效交接：" + ", ".join(missing))
+
+
+def check_dependencies(db, task, work):
+    """Called in the start transaction after routing checks for scored plans."""
+    _check_dependencies(view(db, task), work)
+
+
 def _handoff(db, task, work, report):
-    _fields(report, ("version", "summary", "evidence"), ("run", "source", "artifact", "next", "risk"))
-    for key in report.keys() - {"version"}:
+    _fields(report, ("version", "summary", "evidence"),
+            ("run", "source", "artifact", "next", "risk", "execution"))
+    for key in report.keys() - {"version", "execution"}:
         _text(report[key])
     version = report["version"]
-    plans = _plans(db, task)
+    doc = view(db, task)
+    plans = {plan["version"]: plan for plan in doc["decisions"]}
     if version not in plans or work not in plans[version]["works"]:
         raise ValueError("分工与输入版本不匹配")
+    scored = "assessment" in doc["plan"] or "assessment" in plans[version]
+    if scored and version != doc["revision"]:
+        raise ValueError("评分计划仅可交接当前版本")
     run = report.get("run")
     source = report.setdefault("source", "board" if run else "lead")
     if "assessment" in plans[version]:
-        lead = plans[version]["assessment"]["resolved"][work]["lead"]
-        if source != ("lead" if lead else "board"):
+        target = plans[version]["assessment"]["resolved"][work]
+        if source != target.get("source", "lead" if target["lead"] else "board"):
             raise ValueError("交接来源与评分计划不符，接管须重新绑定")
+    if "execution" in report:
+        if source != "native":
+            raise ValueError("仅 source=native 交接允许填写 execution")
+        _execution(report["execution"])
+    if scored:
+        _check_dependencies(doc, work)
     if source in ("board", "historical"):
         row = db.execute("""SELECT l.revision FROM events e LEFT JOIN task_run_links l ON e.run=l.run
             WHERE e.task=? AND e.work=? AND e.run=? AND e.kind='start'""", (task, work, run)).fetchone()
@@ -218,7 +263,7 @@ def _handoff(db, task, work, report):
                (task, work, version, run, json.dumps(report)))
 
 
-def update(db, task, action, data, work=None, *, assessment=None):
+def update(db, task, action, data, work=None, *, assessment=None, manual_reason=None):
     """Serialize decision changes, dispatch bindings, handoffs and lead closure."""
     _alias(task)
     with db:
@@ -228,9 +273,18 @@ def update(db, task, action, data, work=None, *, assessment=None):
         if _closed(db, task):
             raise ValueError("任务已结项")
         if action == "plan":
+            prior = _plans(db, task).values()
+            if assessment is None and any("assessment" in plan for plan in prior):
+                raise ValueError("已有评分计划，不能再用手工 plan 替代，请使用 task decide --apply")
             _validate(data, scored=assessment is not None)
             if assessment is not None:
                 data = dict(data, assessment=assessment)
+            elif manual_reason is not None and data["works"] and not any(p["works"] for p in prior):
+                if not manual_reason:
+                    raise ValueError("请用 task decide --apply 登记，手工委派需 --manual-reason")
+                _text(manual_reason)
+                data = dict(data, reason=f"手工计划（{manual_reason}） · {data['reason']}")
+                _text(data["reason"])
             if type(data["base"]) is not int or data["base"] != revision:
                 raise ValueError("计划已变更，请核对 base")
             db.execute("INSERT INTO task_decisions(task,revision,mode,plan) VALUES(?,?,?,?)",
@@ -248,7 +302,7 @@ def update(db, task, action, data, work=None, *, assessment=None):
                 raise ValueError("受阻或非当前版本不可结项")
             doc = view(db, task)
             current_runs = [r for r in doc["runs"] if not r["stale"]]
-            if any(r["status"] in ("start", "init", "step", "submitted") for r in current_runs):
+            if any(r["status"] in PENDING for r in current_runs):
                 raise ValueError("仍有运行未结束或等待验收")
             if doc["missing"]:
                 raise ValueError("仍有分工缺少有效交接或独立验收")
@@ -274,6 +328,8 @@ def add_parser(sub):
                             ("close", "从标准输入读取主控结项声明 JSON")):
         action = commands.add_parser(name, help=help_text)
         action.add_argument("task")
+        if name == "plan":
+            action.add_argument("--manual-reason", default="", help="新建手工委派时需明确说明未使用评分的原因")
         if name in ("input", "handoff"):
             action.add_argument("work")
 
@@ -295,7 +351,9 @@ def execute(db, args, *, model_path=None):
             return
         update(db, task, "plan", planning.to_plan(snapshot), assessment=snapshot)
     elif action not in ("show", "input"):
-        update(db, task, action, json.load(sys.stdin), getattr(args, "work", None))
+        data = json.load(sys.stdin)
+        update(db, task, action, data, getattr(args, "work", None),
+               manual_reason=getattr(args, "manual_reason", None))
     result = view(db, task)
     if action == "input":
         context = _context(result["plan"], args.work)
